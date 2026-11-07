@@ -374,17 +374,21 @@ class SystemThermalStatus:
 def normalize_codec_name(value: str) -> str:
     """Canonicalise a logged codec to its mime form.
 
-    dav1d reports a bare "AV1" where every other plugin reports a mime type. The
-    app side is being changed to emit "video/av1", so existing logs are brought
-    into line here — otherwise one codec carries two spellings through chart
-    legends, export file names and comparison grouping, and the same codec reads
-    as two different runs.
+    Some logs record a bare "AV1" where the others record a mime type (vcat-d-ios
+    writes its display name in video.codec_name). They are brought into line here,
+    otherwise one codec carries two spellings through chart legends, export file
+    names and comparison grouping, and the same codec reads as two different runs.
 
-    Deliberately narrow: dav1d is the only plugin with this, so any other value is
-    passed through exactly as logged rather than guessed at.
+    The canonical AV1 mime is "video/av01": Android's MIMETYPE_VIDEO_AV1, the
+    av01 sample entry, and what vcat-d writes. This used to map to "video/av1",
+    which matches nothing, so an iOS log and an Android log of the same AV1 clip
+    still compared as two codecs ("AV1 vs. AV01").
+
+    Deliberately narrow: any other value is passed through exactly as logged
+    rather than guessed at.
     """
     v = (value or "").strip()
-    return "video/av1" if v.lower() == "av1" else v
+    return "video/av01" if v.lower() in ("av1", "video/av1") else v
 
 
 @dataclass

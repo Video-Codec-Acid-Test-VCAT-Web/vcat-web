@@ -3977,7 +3977,7 @@ async function exportTabHtml(tabId) {
     : `VCAT results — ${sources[0].label}`;
 
   const stem = reportFilenameStem(ctx.app, data);
-  const opts = await promptExportOptions(stem, "html", defaultReportTitle(data));
+  const opts = await promptExportOptions(stem, "html");
   if (!opts) return;
   const { filename, title: reportTitle } = opts;
 
@@ -4226,30 +4226,6 @@ function reportFilenameStem(app, payloads) {
   const prefix = app === "vcat_ai" ? "vcatai_report" : "vcatd_report";
 
   return [prefix, ...(codecs.length ? codecs : ["unknown"]), stamp].join("_");
-}
-
-// A report title built from what is actually being compared, e.g.
-// "AV1 vs. AV2 vs. VVC (1920x1080 30fps)". Pre-filled into the dialog as an
-// editable value rather than offered as placeholder text, which looks like a
-// default but leaves the field empty if you don't retype it.
-function defaultReportTitle(payloads) {
-  const vids = payloads.map(d => ((d && d.test_details) || {}).currentTestVideo || {});
-
-  const codecs = [];
-  vids.forEach(v => {
-    const c = codecLabel(v.videoCodec);
-    if (c && !codecs.includes(c)) codecs.push(c);
-  });
-
-  // Only describe the format when every run shares one — "1920x1080 30fps" is a
-  // claim about the comparison, and it is false the moment two runs differ.
-  const uniq = key => [...new Set(vids.map(key).filter(Boolean))];
-  const res = uniq(v => v.resolution);
-  const fps = uniq(v => (Number(v.framerate) > 0 ? `${Math.round(v.framerate)}fps` : ""));
-  const format = (res.length === 1 ? res : []).concat(fps.length === 1 ? fps : []).join(" ");
-
-  const subject = codecs.length ? codecs.join(" vs. ") : "VCAT results";
-  return format ? `${subject} (${format})` : subject;
 }
 
 // Keep a download's name a bare file name: it can't choose a directory, and
@@ -4687,15 +4663,30 @@ function buildHourlySumTable(seriesList, valueKey) {
 // AV1 decoder and a log filename says nothing useful in a chart legend. Falls back
 // to the codec family, then resolution / framerate / file, only if two runs would
 // otherwise carry the same label.
+// The codec's common name, from the MIME type a log records. Upper-casing the MIME as-is
+// made one codec look like two ("AV1 vs. AV01"): vcat-d (Android) writes the standard
+// "video/av01", while vcat-d-ios writes a bare "AV1", which the reader used to turn into
+// "video/av1". Known MIMEs map to one name; anything else is shown as before.
+const CODEC_NAMES = {
+  "av01": "AV1", "av1": "AV1",
+  "av02": "AV2", "av2": "AV2",
+  "vvc": "VVC", "hevc": "HEVC", "avc": "H.264",
+  "x-vnd.on2.vp9": "VP9", "vp9": "VP9",
+  "mlvc": "MLVC",
+};
+
 function codecLabel(codec) {
-  return String(codec || "").replace(/^video\//i, "").toUpperCase();
+  const bare = String(codec || "").trim().replace(/^video\//i, "").toLowerCase();
+  return CODEC_NAMES[bare] || bare.toUpperCase();
 }
 
 function comparisonSeriesLabels(payloads) {
   const parts = payloads.map(d => {
     const v = ((d && d.test_details) || {}).currentTestVideo || {};
+    const info = (d && d.run_info) || {};
     return {
       decoder: String(v.videoDecoder || "").trim(),
+      device: String(info.model || "").trim(),
       codec: codecLabel(v.videoCodec),
       resolution: v.resolution || "",
       framerate: Number(v.framerate) > 0 ? `${Number(v.framerate).toFixed(2)} fps` : "",
@@ -4715,7 +4706,9 @@ function comparisonSeriesLabels(payloads) {
   });
   groups.forEach((idxs, label) => {
     if (idxs.length < 2) return;
-    const key = ["codec", "framerate", "resolution", "file"].find(
+    // Device first: the same decoder on two devices (e.g. iOS vs Android) is the usual
+    // reason two columns share a decoder name.
+    const key = ["device", "codec", "framerate", "resolution", "file"].find(
       k => new Set(idxs.map(i => parts[i][k])).size === idxs.length);
     idxs.forEach(i => {
       labels[i] = key
@@ -4806,7 +4799,7 @@ async function exportTabSpreadsheet(tabId) {
 
   const labels = comparisonSeriesLabels(data);
   const stem = reportFilenameStem(ctx.app, data);
-  const opts = await promptExportOptions(stem, "xlsx", defaultReportTitle(data));
+  const opts = await promptExportOptions(stem, "xlsx");
   if (!opts) return;
   const { filename, title: reportTitle } = opts;
   const infoRows = runFieldRows(sources, data);
