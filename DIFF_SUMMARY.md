@@ -961,6 +961,33 @@ offline.
 vcat-d now also runs on iOS. vcat_web reads an iOS device's logs the way it reads an Android
 one's. Live monitoring of iOS is out of scope.
 
+### Log format (`vcat_telemetry_reader.py`, `vcat_telemetry_data_models.py`)
+vcat-d-ios writes the same JSON header + CSV layout as Android, but has not yet picked up
+all of Android's log changes. The reader handles both without hard-coding today's iOS
+quirks, so it should keep working once the iOS format catches up.
+- **Platform detection.** `detect_platform()` reads the header's `device_info`: an
+  `os_version` starting "iOS"/"iPadOS", or Apple as manufacturer with no `android_version`,
+  is iOS. `DeviceInfo` gains `platform` and `os_version` (filled for both platforms;
+  `android_version` is kept).
+- **Header version.** iOS logs are `header_version: 1`, which the Android minimum of 2
+  rejected. The minimum is now per platform (`_MIN_HEADER_VERSION`: Android 2, iOS 1).
+- **Battery level scale.** Android logs `battery.level` as a 0–1 fraction; iOS logs 0–100,
+  which read as 10,000 %. `_battery_level_scale()` picks the scale per file from the data
+  (any value > 1 means percent) rather than by platform.
+- **Blank columns.** iOS leaves CPU clocks, charge counter, battery current and battery
+  temperature empty; the blank clocks crashed the reader. Blanks now read as 0
+  (`_int_or_zero` / `_float_or_zero`), and blank clocks are left out of the frequency map,
+  so the CPU-frequency and f_rms views are simply empty for iOS. `system.thermal_status`
+  `NONE` reads as 0, as before.
+- **Battery temperature not recorded** → `_battery_temp_series()` sends an empty series
+  instead of a flat 0 °C line (no real run sits at exactly 0 throughout).
+- **Header fields.** Memory/storage as raw byte counts are formatted like Android's
+  ("11.27 GB"); CPU `coreGroups` (count/type, no clocks) are kept as `cpu.core_groups`.
+- **OS label.** `run_info` adds `platform` and `os_version`; the comparison header and the
+  report/spreadsheet rows say "OS" ("iOS 27.0.1", "Android 14") instead of "Android".
+- The no-device start screen no longer says "No Android device found"; it reads "No device
+  connected" and points iOS users at browsing logs.
+
 ### Backend (`vcat_ios.py`, new; `vcat_telemetry.py`)
 - iOS devices are reached through Xcode's `devicectl`. Each existing device request checks
   whether the device ID is an iOS one and, if so, uses `devicectl` instead of ADB, so the
