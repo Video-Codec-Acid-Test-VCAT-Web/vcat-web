@@ -36,10 +36,12 @@ order shared by page and report, labelled spreadsheet axes; and (AD) **chart tim
 dialog with a title that heads every graph, and a provenance line in the HTML report; and
 (AF) **Test Results summary view** — one line per run from the device's
 `test_summary.json`; and (AG) **f_rms distribution** — weighted p5/p50/p95 and the minimum
-beside f_rms.
+beside f_rms; and (AH) **iOS device logs** — vcat-d-ios logs read over `devicectl`, with a
+device picker for cross-device comparison; and (AI) **comparison report fixes** — no
+default title, one name per codec, runs told apart by device.
 (A/B → `4fa2a5b`; C → `237b96a`; D → `61898ff`; E → `038ea4a`; F → `233d5d3`;
 G → `72f3786` (+ `1acbfdb`); H → `5ff0c88`/`36cfcd3`; I → `072d296`; J → `d4a15aa`;
-K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG are the current change.)
+K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG → `f3b126d`; AH → `468d8c8`; AI → `4c020a7`.)
 
 ---
 
@@ -954,6 +956,59 @@ offline.
 
 ---
 
+## AH. iOS device logs (vcat-d-ios)
+
+vcat-d now also runs on iOS. vcat_web reads an iOS device's logs the way it reads an Android
+one's. Live monitoring of iOS is out of scope.
+
+### Backend (`vcat_ios.py`, new; `vcat_telemetry.py`)
+- iOS devices are reached through Xcode's `devicectl`. Each existing device request checks
+  whether the device ID is an iOS one and, if so, uses `devicectl` instead of ADB, so the
+  frontend barely changed.
+- The device list includes cable-connected iOS devices, e.g. "RoncaTech Test iPhone 1 (iOS)".
+- The vcat-d build is found automatically, including developer builds such as
+  `com.roncatech.vcat.ios.dronca`, and its `Documents/` folder is read
+  (`test_results/`, `playlist/`). Paths outside `Documents/` are rejected.
+- Device details: name, model, iOS version and storage from `devicectl`; memory, display and
+  CPU clusters (e.g. "arm64: 2× performance, 4× efficiency") from the newest log's header,
+  so a phone with no logs shows less.
+- Fix: an over-escaped regex probably left Android's "CPU:" line empty after a Launch.
+
+### Frontend (`static/main.js`, `static/index.html`)
+- Test Results, Open, Download (CSV/Excel) and Compare work as on Android. Launch, Go Live,
+  Run Config, Console and Ping are hidden for iOS.
+- **"Open file on device…" has a Device dropdown**, so a log from the iPhone can be compared
+  with one from an Android device. It opens on the device the current tab's log came from.
+- **Device logs remember their device.** Before, they were re-read from whichever device was
+  selected in the header, so changing that selection could send a comparison, Excel export
+  or f_rms calculation to the wrong device.
+- The comparison's Source row names the device ("on RoncaTech Test iPhone 1").
+
+Verified with both devices attached: logs open from each by device ID, and an iOS log
+resolves for Excel and f_rms export.
+
+## AI. Comparison report fixes
+
+An iOS-vs-Android comparison of the same AV1 clip came out titled "AV1 vs. AV01", with the
+two runs labelled by codec spelling.
+
+- **No default report title.** The export dialog's title field starts empty. It had been
+  pre-filled from the runs' codecs (§ AE), so every report got a title, which heads every
+  graph and moves the metric to a subtitle. With no title, each graph is headed by its metric
+  again ("Battery Level (%)"); a title entered in the dialog still heads every graph.
+  `defaultReportTitle()` is removed. The spreadsheet already handled an empty title.
+- **One codec, one name.** `normalize_codec_name` mapped vcat-d-ios's bare `AV1` to
+  `video/av1`, which matches nothing. It now maps to `video/av01`, the standard MIME vcat-d
+  (Android) writes. Codecs display by name (AV1, AV2, VVC, HEVC, H.264, VP9, MLVC) rather
+  than the upper-cased MIME, which also tidies the report file name
+  (`vcatd_report_AV1_<stamp>`).
+- **Runs told apart by device.** Two runs of the same decoder are labelled by device first
+  ("vcat-dav1d-1.5.3 iPhone19,2" vs "… CPH2625"), before codec, frame rate, resolution and
+  file.
+
+Root cause on the app side: vcat-d-ios writes its display name in `video.codec_name` where
+Android writes the MIME. To be fixed in vcat-d-ios.
+
 ## ⚠️ Notes before pushing
 
 - **Debug timing values** are currently in place and should likely be reverted:
@@ -989,3 +1044,7 @@ offline.
   with `overflow: hidden`); § P improved but did not eliminate the overhang.
 - **PDF charts keep the app's dark theme** (the card colour is painted behind each
   transparent canvas). A light-theme export would need the charts re-rendered.
+- **iOS log access (§ AH) has three limits:** development-signed builds only (`devicectl`
+  cannot read the files of Ad Hoc/TestFlight builds; `UIFileSharingEnabled` +
+  `pymobiledevice3` would remove that limit); cable-connected devices only (a sleeping
+  network-paired device stalls every request); macOS only (needs Xcode).
