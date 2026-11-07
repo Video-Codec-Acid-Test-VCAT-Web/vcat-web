@@ -169,6 +169,8 @@ async function isVcatRunning(deviceId, app = "vcat_d") {
 // Run Config / Console are enabled only when it IS running.
 async function updateVcatdToolbar(deviceId) {
   if (!deviceId) return;
+  applyDevicePlatformUI(deviceId);
+  if (isIosDevice(deviceId)) return;  // no live controls on iOS
   const running = await isVcatRunning(deviceId);
   setBtnEnabled(document.getElementById("launch-btn"), !running);
   setBtnEnabled(document.getElementById("connect-btn"), running);
@@ -835,6 +837,7 @@ function handleConnectClick(source, saved = false) {
           }
           fileTabSources[tabId] = {
             app: "vcat_d", kind: saved ? "saved" : "device", path: filePath, label: tabLabel,
+            device: saved ? "" : deviceId,
           };
           fileTabPayloads[tabId] = data;
           enableComparePicker(tabId);
@@ -2234,6 +2237,23 @@ function updatePlayerControlsState(tabId) {
 
 let _lastDeviceValue = null;
 
+// iOS devices seen in the device list, by UDID -> {id, name, model, ...}.
+// iOS has no ADB: logs and playlists can be read, but there is no live session.
+const iosDevices = {};
+function isIosDevice(deviceId) {
+  return !!(deviceId && iosDevices[deviceId]);
+}
+
+// Hide the controls that need ADB (Launch, Go Live, Run Config, Console, Ping)
+// for an iOS device, and bring them back for an Android one.
+function applyDevicePlatformUI(deviceId) {
+  const ios = isIosDevice(deviceId);
+  ["launch-btn", "connect-btn", "run-config-btn", "console-btn", "ping-btn"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = ios ? "none" : "";
+  });
+}
+
 async function handleDeviceSelection() {
   const deviceSelect = document.getElementById("device");
   const selectedDeviceId = deviceSelect?.value;
@@ -2251,7 +2271,9 @@ async function handleDeviceSelection() {
   _lastDeviceValue = selectedDeviceId;
 
   if (selectedDeviceId && deviceSelect.options.length > 0) {
-    updateDeviceTabLabel(selectedDeviceId);
+    applyDevicePlatformUI(selectedDeviceId);
+    updateDeviceTabLabel(
+      isIosDevice(selectedDeviceId) ? iosDevices[selectedDeviceId].name : selectedDeviceId);
 
     // Detect installed VCAT apps and build the far-left app rail on selection
     // (independent of going live).
@@ -2785,6 +2807,7 @@ function openAiLogFile(filePath, saved = false) {
       }
       fileTabSources[tabId] = {
         app: "vcat_ai", kind: saved ? "saved" : "device", path: filePath, label: fileName,
+        device: saved ? "" : deviceId,
       };
       fileTabPayloads[tabId] = data;
       enableComparePicker(tabId);
@@ -3153,7 +3176,7 @@ async function handleCompareSelect(select) {
   }
 
   const next = choice === "device"
-    ? await pickDeviceFile(base[0].app)
+    ? await pickDeviceFile(base[0].app, (base.find(b => b.kind === "device") || {}).device)
     : await pickLocalCompareFile();
   if (!next) return;  // cancelled
 
@@ -3210,41 +3233,32 @@ async function handleCompareFileInput(input) {
 
 let _deviceComparePick = null;
 
-// Modal list of the device's test-result CSVs for the given app.
-async function pickDeviceFile(app) {
-  const deviceId = document.getElementById("device")?.value;
-  if (!deviceId) {
+// Display name for a device id: the iOS device name, or the ADB serial.
+function deviceLabel(deviceId) {
+  if (!deviceId) return "";
+  return isIosDevice(deviceId) ? iosDevices[deviceId].name : deviceId;
+}
+
+// Modal list of a device's test-result CSVs for the given app. A dropdown at the
+// top picks which connected device to browse, so a log can be compared against
+// one from another device (an Android run against an iOS one, say). Starts on
+// the device the tab's own log came from, else the one selected in the header.
+async function pickDeviceFile(app, preferredDevice) {
+  const devices = [...(document.getElementById("device")?.options || [])]
+    .map(o => ({ id: o.value, label: o.textContent }));
+  if (!devices.length) {
     alert("No device connected — use “Browse local file…” instead.");
     return null;
   }
-  const root = await getAppRoot(deviceId, app);
-  if (!root) {
-    alert(`No ${appLabel(app)} data folder found on ${deviceId}.`);
-    return null;
-  }
-
-  let files = [];
-  const resultsDir = `${root}/test_results`;
-  try {
-    const path = `${resultsDir}/*.csv`;
-    const res = await fetch(
-      `/api/device/test_results_files?session=${session_token}&device=${deviceId}&path=${encodeURIComponent(path)}`
-    );
-    if (res.ok) files = await res.json();  // backend sorts newest-first
-  } catch (err) {
-    console.error("Compare: device file list failed:", err);
-  }
-
-  // Same summary the Test Results tab uses: picking which run to compare against
-  // is exactly where a file name tells you least.
-  const summary = await fetchTestSummary(deviceId, resultsDir);
-  if (!files.length) {
-    alert(`No ${appLabel(app)} test-result files found on ${deviceId}.`);
-    return null;
-  }
+  const current = document.getElementById("device")?.value;
+  const initial = [preferredDevice, current].find(id => id && devices.some(d => d.id === id))
+    || devices[0].id;
 
   const modal = document.getElementById("compare-picker-modal");
   const body = document.getElementById("compare-picker-body");
+  const header = document.querySelector("#compare-picker-modal thead tr");
+  const picker = document.getElementById("compare-picker-device");
+
   return new Promise(resolve => {
     const finish = (val) => {
       _deviceComparePick = null;
@@ -3253,43 +3267,102 @@ async function pickDeviceFile(app) {
     };
     _deviceComparePick = finish;
 
-    const header = document.querySelector("#compare-picker-modal thead tr");
-    const haveSummary = Object.keys(summary).length > 0;
-    if (header) {
-      header.innerHTML = haveSummary
-        ? "<th>Run</th><th class='size-col'>Size</th>"
-        : "<th>Name</th><th>Date</th><th class='size-col'>Size</th>";
-    }
-
-    body.innerHTML = "";
-    files.forEach(f => {
+    const message = (text, color = "#aaa") => {
+      body.innerHTML = "";
       const tr = document.createElement("tr");
-      const size = document.createElement("td");
-      size.className = "size-col";
-      size.textContent = fmtFileSize(f.size);
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.style.color = color;
+      td.textContent = text;
+      tr.appendChild(td);
+      body.appendChild(tr);
+    };
 
-      const entry = haveSummary ? summary[f.filename] : null;
-      if (haveSummary) {
-        const run = document.createElement("td");
-        // A log the summary doesn't cover still has to be pickable.
-        run.textContent = entry ? summaryLine(entry) : f.filename;
-        run.title = f.filename;
-        tr.append(run, size);
-      } else {
-        const name = document.createElement("td");
-        name.textContent = f.filename;
-        const date = document.createElement("td");
-        date.textContent = f.date || "";
-        tr.append(name, date, size);
+    // Each device switch bumps this, so a slow listing for a device the user has
+    // already moved off can't overwrite the one they're looking at now.
+    let generation = 0;
+
+    async function showDevice(deviceId) {
+      const mine = ++generation;
+      message("Loading…");
+
+      const root = await getAppRoot(deviceId, app);
+      if (mine !== generation) return;
+      if (!root) return message(`No ${appLabel(app)} data found on ${deviceLabel(deviceId)}.`);
+
+      const resultsDir = `${root}/test_results`;
+      let files = [];
+      try {
+        const path = `${resultsDir}/*.csv`;
+        const res = await fetch(
+          `/api/device/test_results_files?session=${session_token}&device=${encodeURIComponent(deviceId)}` +
+          `&path=${encodeURIComponent(path)}`);
+        if (res.ok) files = await res.json();  // backend sorts newest-first
+      } catch (err) {
+        console.error("Compare: device file list failed:", err);
+      }
+      // Same summary the Test Results tab uses: picking which run to compare
+      // against is exactly where a file name tells you least.
+      const summary = await fetchTestSummary(deviceId, resultsDir);
+      if (mine !== generation) return;
+      if (!Array.isArray(files) || !files.length) {
+        return message(`No ${appLabel(app)} test-result files on ${deviceLabel(deviceId)}.`);
       }
 
-      // The picked column keeps the file name as its label: that label becomes
-      // the comparison tab's id and its column heading, where a 44-character
-      // summary line would just be truncated.
-      tr.onclick = () => finish({ app, kind: "device", path: f.path, label: f.filename });
-      body.appendChild(tr);
-    });
+      const haveSummary = Object.keys(summary).length > 0;
+      if (header) {
+        header.innerHTML = haveSummary
+          ? "<th>Run</th><th class='size-col'>Size</th>"
+          : "<th>Name</th><th>Date</th><th class='size-col'>Size</th>";
+      }
+
+      body.innerHTML = "";
+      files.forEach(f => {
+        const tr = document.createElement("tr");
+        const size = document.createElement("td");
+        size.className = "size-col";
+        size.textContent = fmtFileSize(f.size);
+
+        const entry = haveSummary ? summary[f.filename] : null;
+        if (haveSummary) {
+          const run = document.createElement("td");
+          // A log the summary doesn't cover still has to be pickable.
+          run.textContent = entry ? summaryLine(entry) : f.filename;
+          run.title = f.filename;
+          tr.append(run, size);
+        } else {
+          const name = document.createElement("td");
+          name.textContent = f.filename;
+          const date = document.createElement("td");
+          date.textContent = f.date || "";
+          tr.append(name, date, size);
+        }
+
+        // The picked column keeps the file name as its label: that label becomes
+        // the comparison tab's id and its column heading, where a 44-character
+        // summary line would just be truncated. `device` travels with it so the
+        // log is always re-read from the device it was picked on.
+        tr.onclick = () => finish({
+          app, kind: "device", path: f.path, label: f.filename, device: deviceId,
+        });
+        body.appendChild(tr);
+      });
+    }
+
+    if (picker) {
+      picker.innerHTML = "";
+      devices.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.label;
+        picker.appendChild(opt);
+      });
+      picker.value = initial;
+      picker.onchange = () => showDevice(picker.value);
+    }
+
     modal.style.display = "block";
+    showDevice(initial);
   });
 }
 
@@ -3329,7 +3402,9 @@ function compareTabLabel(sources) {
 }
 
 async function loadTelemetryFor(src) {
-  const deviceId = document.getElementById("device")?.value || "";
+  // Device logs are read from the device they were picked on, which need not be
+  // the one selected in the header (a comparison can span devices).
+  const deviceId = src.device || document.getElementById("device")?.value || "";
   const url = src.kind === "saved"
     ? `/api/vcat_monitor/load_saved?session=${session_token}&app=${src.app}` +
       `&name=${encodeURIComponent(src.path)}`
@@ -3376,8 +3451,17 @@ function compareColumnHead(src, side) {
   device.className = "cmp-col-device";
 
   head.append(name, device);
-  head.title = `${src.label} (${src.kind === "device" ? "on device" : "local file"})`;
+  head.title = `${src.label} (${src.kind === "device" ? `on ${deviceLabel(src.device) || "device"}` : "local file"})`;
   return head;
+}
+
+// OS string for a run. iOS logs already write "iOS 27.0.1"; Android logs write
+// "14 (32-bit)" or just "15", so prefix only the bare number.
+function runOsLabel(info) {
+  const os = String(info.os_version || info.android_version || "").trim();
+  if (!os) return "";
+  if (info.platform === "ios") return /^i(pad)?os/i.test(os) ? os : `iOS ${os}`;
+  return /^android/i.test(os) ? os : `Android ${os}`;
 }
 
 // Which device a comparison column came from. Guessing it from the file name was
@@ -3385,12 +3469,10 @@ function compareColumnHead(src, side) {
 function compareDeviceRows(info) {
   const shown = v => (v && String(v).trim()) || "—";
   const device = [info.manufacturer, info.model].filter(Boolean).join(" ");
-  const android = String(info.android_version || "").trim();
   return [
     ["Device", shown(device)],
     ["SoC", shown(info.soc || info.soc_model)],
-    // Logs record this as "14 (32-bit)" or just "15"; prefix only the bare number.
-    ["Android", android ? (/^android/i.test(android) ? android : `Android ${android}`) : "—"],
+    ["OS", runOsLabel(info) || "—"],
   ];
 }
 
@@ -4521,13 +4603,14 @@ function runFieldRows(sources, payloads) {
     row("Device", (v, info) => [info.manufacturer, info.model].filter(Boolean).join(" ")),
     row("SoC vendor", (v, info) => info.soc_manufacturer),
     row("SoC", (v, info) => info.soc_model),
-    row("Android", (v, info) => info.android_version),
+    row("OS", (v, info) => runOsLabel(info)),
     row("vcat version", (v, info) => info.vcat_version),
     row("Playlist", (v, info) => info.playlist),
     row("Test duration", (v, info, i) => formatElapsedClock(spans[i])),
     row("Execution ID", (v, info) => info.execution_id),
     row("Log file", (v, info, i) => sources[i].label),
-    row("Source", (v, info, i) => (sources[i].kind === "device" ? "on device" : "local file")),
+    row("Source", (v, info, i) => (sources[i].kind === "device"
+      ? `on ${deviceLabel(sources[i].device) || "device"}` : "local file")),
   ];
 }
 
@@ -4745,7 +4828,7 @@ async function exportTabSpreadsheet(tabId) {
             kind: src.kind,
             path: src.path,
             label: src.label,
-            device: document.getElementById("device")?.value || "",
+            device: src.device || document.getElementById("device")?.value || "",
           })),
           notes: [
             `Sheets: ${sheets.map(sh => sh.sheet).join(", ")} — ` +
@@ -4827,6 +4910,30 @@ function updateDeviceTabLabel(deviceName) {
   if (btn) btn.textContent = deviceName || "Device";
 }
 
+// "ARMv8: 4×2.0 GHz Cortex-A55, 4×2.5 GHz Cortex-A78" for Android, and
+// "arm64: 2× performance, 4× efficiency" for iOS, which reports clusters with
+// no clocks or core names.
+function cpuSummary(cpu) {
+  const groups = cpu.core_groups || [];
+  if (groups.length) {
+    const lines = groups.map(g => `${g.count}× ${g.type || "core"}`).join(", ");
+    return `${cpu.architecture || "CPU"}: ${lines}`;
+  }
+  const coreCounts = {};
+  Object.values(cpu.cores || {}).forEach(core => {
+    const match = core.match(/Cortex-[A-Z0-9]+/);
+    const freqMatch = core.match(/(\d+)\s*MHz/);
+    if (match && freqMatch) {
+      const label = `${(parseInt(freqMatch[1]) / 1000).toFixed(1)} GHz ${match[0]}`;
+      coreCounts[label] = (coreCounts[label] || 0) + 1;
+    }
+  });
+  const coreLines = Object.entries(coreCounts)
+    .map(([label, count]) => `${count}×${label}`)
+    .join(", ");
+  return `ARMv8: ${coreLines}`;
+}
+
 function populateDeviceInfo(info) {
   if (!info) {
     document.getElementById("device-ip").textContent = "Unavailable";
@@ -4847,21 +4954,7 @@ function populateDeviceInfo(info) {
   document.getElementById("device-memory").textContent =
     `${info.memory.total} / ${info.memory.available}`;
 
-  const coreCounts = {};
-  Object.values(info.cpu.cores).forEach(core => {
-    const match = core.match(/Cortex-[A-Z0-9]+/);
-    const freqMatch = core.match(/(\\d+)\\s*MHz/);
-    if (match && freqMatch) {
-      const label = `${(parseInt(freqMatch[1]) / 1000).toFixed(1)} GHz ${match[0]}`;
-      coreCounts[label] = (coreCounts[label] || 0) + 1;
-    }
-  });
-
-  const coreLines = Object.entries(coreCounts)
-    .map(([label, count]) => `${count}×${label}`)
-    .join(", ");
-
-  document.getElementById("device-cpu").textContent = `ARMv8: ${coreLines}`;
+  document.getElementById("device-cpu").textContent = cpuSummary(info.cpu || {});
 
   loadPlaylistFiles(info.device_id);
   loadTestResults(info.device_id)
@@ -4926,6 +5019,13 @@ async function syncDeviceList(initial) {
   } catch (e) { return; }
   if (!Array.isArray(devices)) return;
 
+  // iOS devices ride along in the same list; this adds their names and marks
+  // them so the Device tab can drop the ADB-only controls.
+  try {
+    const ios = await (await fetch(`${API_BASE}/api/ios_devices?session=${session_token}`)).json();
+    if (Array.isArray(ios)) ios.forEach(d => { iosDevices[d.id] = d; });
+  } catch (e) { /* no devicectl here — Android only */ }
+
   const sel = document.getElementById("device");
   const incoming = new Set(devices);
   const existing = new Set([...sel.options].map(o => o.value));
@@ -4935,7 +5035,7 @@ async function syncDeviceList(initial) {
     if (!existing.has(id)) {
       const opt = document.createElement("option");
       opt.value = id;
-      opt.textContent = id;
+      opt.textContent = isIosDevice(id) ? `${iosDevices[id].name} (iOS)` : id;
       sel.appendChild(opt);
       if (!initial) console.log("🔌 Device connected:", id);
     }

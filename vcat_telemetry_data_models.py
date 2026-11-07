@@ -169,6 +169,9 @@ class CoreInfo:
 class CPUInfo:
     architecture: str = ""
     cores: List[CoreInfo] = field(default_factory=list)
+    # iOS describes the CPU as clusters ([{"count": 2, "type": "performance"}, ...])
+    # with no per-core clocks; empty for Android.
+    core_groups: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -189,6 +192,33 @@ class StorageInfo:
     available: str = ""
 
 
+def detect_platform(device_info: dict) -> str:
+    """"ios" or "android" from a log header's device_info block. iOS logs have no
+    android_version and report os_version as "iOS x.y" with Apple as maker."""
+    d = device_info or {}
+    os_version = str(d.get("os_version", "") or "").strip().lower()
+    if os_version.startswith(("ios", "ipados")):
+        return "ios"
+    if not d.get("android_version") and str(d.get("manufacturer", "")).strip().lower() == "apple":
+        return "ios"
+    return "android"
+
+
+def _format_bytes(value) -> str:
+    gb = value / (1024 ** 3)
+    return f"{gb:.2f} GB"
+
+
+def _size_fields(d) -> dict:
+    """memory/storage total+available. Android logs write preformatted strings
+    ("11.18 GB"); iOS logs write raw byte counts, so format those the same way."""
+    out = {}
+    for key in ("total", "available"):
+        v = (d or {}).get(key, "")
+        out[key] = _format_bytes(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v or "")
+    return out
+
+
 @dataclass
 class DeviceInfo:
     manufacturer: str = ""
@@ -196,6 +226,11 @@ class DeviceInfo:
     soc_manufacturer: str = ""
     soc: str = ""
     android_version: str = ""
+    # "android" or "ios". Android logs carry android_version; iOS logs carry
+    # os_version ("iOS 27.0.1"). os_version is filled for both so callers that
+    # just want "the OS string" don't have to care which platform wrote the log.
+    platform: str = "android"
+    os_version: str = ""
     ip_addr: str = "none"
     cpu: CPUInfo = field(default_factory=CPUInfo)
     display_resolution: DisplayResolution = field(default_factory=DisplayResolution)
@@ -204,23 +239,31 @@ class DeviceInfo:
 
     @classmethod
     def from_dict(cls, data: dict, ip_addr: str = "none") -> "DeviceInfo":
-        cpu_data = data.get("cpu", {})
+        cpu_data = data.get("cpu", {}) or {}
+        # iOS logs describe the CPU as coreGroups (count/type, no clocks) rather
+        # than per-core descriptors, so there is nothing for parse_cores to read.
         core_objs = parse_cores(cpu_data.get("cores", {}))
+        platform = detect_platform(data)
+        android_version = str(data.get("android_version", "") or "")
+        os_version = str(data.get("os_version", "") or "") or android_version
 
         return cls(
             manufacturer=data.get("manufacturer", ""),
             model=data.get("model", ""),
             soc_manufacturer=data.get("soc_manufacturer", ""),
             soc=data.get("soc", ""),
-            android_version=data.get("android_version", ""),
+            android_version=android_version,
+            platform=platform,
+            os_version=os_version,
             ip_addr=ip_addr,
             cpu=CPUInfo(
                 architecture=cpu_data.get("architecture", ""),
-                cores=core_objs
+                cores=core_objs,
+                core_groups=[g for g in (cpu_data.get("coreGroups") or []) if isinstance(g, dict)],
             ),
             display_resolution=DisplayResolution(**data.get("display_resolution", {})),
-            memory=MemoryInfo(**data.get("memory", {})),
-            storage=StorageInfo(**data.get("storage", {}))
+            memory=MemoryInfo(**_size_fields(data.get("memory"))),
+            storage=StorageInfo(**_size_fields(data.get("storage")))
         )
 
     def to_dict(self) -> dict:
@@ -231,12 +274,15 @@ class DeviceInfo:
             "soc": self.soc,
             "ip_addr" : self.ip_addr,
             "android_version": self.android_version,
+            "platform": self.platform,
+            "os_version": self.os_version,
             "cpu": {
                 "architecture": self.cpu.architecture,
                 "cores": {
                     f"core{core.core_id}": f"{core.core_type}, {core.frequency_mhz} MHz"
                     for core in self.cpu.cores
                 },
+                "core_groups": self.cpu.core_groups,
             },
             "display_resolution": {
                 "width": self.display_resolution.width,

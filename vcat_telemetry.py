@@ -69,11 +69,13 @@ caffeinate_proc = subprocess.Popen(["caffeinate", "-i"])
 import requests
 import vcat_adb
 import vcat_http_proxy
+import vcat_ios
 
 from flask import Flask, jsonify, make_response, request, Response, send_from_directory, send_file
 from vcat_logging import logger
 from vcat_telemetry_data_models import *
 from vcat_telemetry_reader import *
+from vcat_telemetry_reader import parse_json_header
 from vcat_telemetry_writer import *
 from vcat_config import *
 
@@ -1074,7 +1076,13 @@ def require_valid_session_device_and_path(func):
             logger.error(f"{func.__name__} called with invalid or missing device_id")
             return jsonify({"error": "Invalid or missing device ID"}), 400
 
-        if not path.startswith("/sdcard/"):
+        # Android paths live under /sdcard/; iOS paths are relative to the vcat-d
+        # app container and must stay under Documents/.
+        if vcat_ios.is_ios_device(device_id):
+            path_ok = vcat_ios.valid_path(path)
+        else:
+            path_ok = path.startswith("/sdcard/")
+        if not path_ok:
             logger.error(f"{func.__name__} called with invalid path: [{path}]")
             return jsonify({"error": "Invalid or missing path"}), 400
 
@@ -1202,6 +1210,9 @@ def launch_vcat(session_id: str, device_id: str, package: str = "com.roncatech.v
 @app.route("/api/device/vcat_running")
 @require_valid_session_and_device
 def vcat_running(session_id, device_id):
+    if vcat_ios.is_ios_device(device_id):
+        # No live control on iOS, so never report the app as running.
+        return jsonify({"running": False, "platform": "ios"})
     package = _package_for_app(request.args.get("app", "vcat_d"))
     running = is_vcat_running(session_id, device_id, package)
     return jsonify({"running": running})
@@ -1210,6 +1221,9 @@ def vcat_running(session_id, device_id):
 @app.route("/api/device/launch_vcat")
 @require_valid_session_and_device
 def launch_vcat_api(session_id, device_id):
+    if vcat_ios.is_ios_device(device_id):
+        return jsonify({"launched": False, "already_running": False,
+                        "error": "Launching VCAT is not supported on iOS"}), 400
     package = _package_for_app(request.args.get("app", "vcat_d"))
     launched, already_running = launch_vcat(session_id, device_id, package)
     return jsonify({"launched": launched, "already_running": already_running})
@@ -1238,6 +1252,10 @@ def get_device_file(
     Raises:
         Exception: If pull fails or directory is not writable.
     """
+
+    if vcat_ios.is_ios_device(device_id):
+        return vcat_ios.copy_file(
+            device_id, device_file_path, None if force_temp else local_path or None)
 
     if force_temp or not local_path:
         base_name = os.path.basename(device_file_path)
@@ -1319,7 +1337,17 @@ def ping_device(session_id, device_id):
 @app.route("/api/all_connected_devices", methods=["GET"])
 @require_valid_session
 def api_devices(session_id):
-    return jsonify(vcat_adb.get_adb_devices(session_id))
+    # ADB serials first, then iOS UDIDs. Labels/platform for the iOS entries
+    # come from /api/ios_devices.
+    devices = list(vcat_adb.get_adb_devices(session_id) or [])
+    devices += [d["id"] for d in vcat_ios.list_devices() if d["id"] not in devices]
+    return jsonify(devices)
+
+
+@app.route("/api/ios_devices", methods=["GET"])
+@require_valid_session
+def api_ios_devices(session_id):
+    return jsonify(vcat_ios.list_devices())
 
 
 @app.route("/api/device/address_of", methods=["GET"])
@@ -1338,12 +1366,55 @@ def api_ip_port(session_id, device_id):
 device_info_cache: LRUCache[str, DeviceInfo] = LRUCache(10)
 
 
+def get_ios_device_info(device_id: str, refresh: bool = False) -> Optional[DeviceInfo]:
+    """Device details for an iOS device. devicectl gives the name, model, OS and
+    storage size; the CPU clusters, memory and display come from the header of
+    the newest log on the device, which is the app's own view of the hardware.
+    A device with no logs yet just shows less."""
+    if not refresh and device_id in device_info_cache:
+        return device_info_cache[device_id]
+    dev = vcat_ios.get_device(device_id)
+    if dev is None:
+        return None
+
+    header: dict = {}
+    try:
+        logs = [f for f in vcat_ios.list_files(device_id, f"{vcat_ios.IOS_ROOT}/test_results/*.csv")]
+        logs.sort(key=lambda f: f["name"], reverse=True)
+        if logs:
+            text = vcat_ios.read_file(device_id, logs[0]["path"]).decode("utf-8", errors="replace")
+            lines = text.splitlines(True)
+            head_at = next((i for i, l in enumerate(lines) if l.startswith("test.timestamp")), 0)
+            _, header, _, _, _ = parse_json_header(lines[:head_at])
+    except Exception as e:
+        logger.debug(f"[ios] could not read a log header from {device_id}: {e}")
+
+    info = DeviceInfo.from_dict(header or {})
+    info.platform = "ios"
+    info.manufacturer = "Apple"
+    info.model = dev["model"] or info.model
+    info.soc_manufacturer = info.soc_manufacturer or "Apple"
+    info.soc = dev["product_type"] or info.soc
+    if dev["os_version"]:
+        info.os_version = f"{'iPadOS' if dev['device_type'] == 'iPad' else 'iOS'} {dev['os_version']}"
+    if not info.storage.total and dev["storage_bytes"]:
+        info.storage.total = f"{dev['storage_bytes'] / 1e9:.0f} GB"
+    info.ip_addr = ""  # no network address to show: iOS is reached over devicectl
+    device_info_cache[device_id] = info
+    return info
+
+
 @app.route("/api/device/info", methods=["GET"])
 @require_valid_session_and_device
 def api_device_info(session_id, device_id):
 
     try:
         refresh = request.args.get("refresh") in ("1", "true", "yes")
+        if vcat_ios.is_ios_device(device_id):
+            info = get_ios_device_info(device_id, refresh=refresh)
+            if info is None:
+                return jsonify({"error": "iOS device not found"}), 404
+            return jsonify(info.to_dict())
         device_info, error_response = get_device_info(session_id, device_id, refresh=refresh)
         if error_response:
             return error_response
@@ -1532,6 +1603,10 @@ def api_device_vcat_apps(session_id, device_id):
     Returns the VCAT app builds installed on the device, in profile order.
     The frontend renders one left-rail tab per entry.
     """
+    if vcat_ios.is_ios_device(device_id):
+        bundle = vcat_ios.find_vcat_app(device_id)
+        return jsonify([{"id": "vcat_d", "label": "vcat-d", "package": bundle}] if bundle else [])
+
     installed = vcat_adb.list_installed_packages(session_id, device_id)
     apps = [
         {"id": p["id"], "label": p["label"], "package": p["package"]}
@@ -1548,6 +1623,11 @@ def api_device_scan_folders(session_id, device_id):
     Filesystem scan for each app's data folder (no app running required).
     Used for non-live log viewing. See vcat_adb.scan_vcat_data_folders.
     """
+    if vcat_ios.is_ios_device(device_id):
+        if not vcat_ios.find_vcat_app(device_id):
+            return jsonify({})
+        root = vcat_ios.IOS_ROOT
+        return jsonify({"vcat_d": {"root": root, "test_results": f"{root}/test_results"}})
     return jsonify(vcat_adb.scan_vcat_data_folders(session_id, device_id))
 
 
@@ -1558,7 +1638,10 @@ def api_device_root_folder(session_id, device_id):
     Resolves the on-device VCAT data folder (user-selected, no fixed name) by
     asking the app to log it via broadcast. See vcat_adb.get_device_root_folder.
     """
-    root = vcat_adb.get_device_root_folder(session_id, device_id)
+    if vcat_ios.is_ios_device(device_id):
+        root = vcat_ios.IOS_ROOT if vcat_ios.find_vcat_app(device_id) else None
+    else:
+        root = vcat_adb.get_device_root_folder(session_id, device_id)
     if not root:
         return jsonify({"error": "Could not resolve device root folder"}), 404
     return jsonify({"root_folder": root})
@@ -1569,7 +1652,10 @@ def api_device_root_folder(session_id, device_id):
 def api_device_files(session_id, device_id, path):
 
     try:
-        filenames = get_files(session_id, device_id, path)
+        if vcat_ios.is_ios_device(device_id):
+            filenames = sorted(f["path"] for f in vcat_ios.list_files(device_id, path))
+        else:
+            filenames = get_files(session_id, device_id, path)
 
         return jsonify(filenames)
 
@@ -1589,10 +1675,17 @@ def api_device_test_summary(session_id, device_id, path):
     file names.
     """
     try:
-        out = subprocess.run(
-            ["adb", "-s", device_id, "exec-out", f"cat '{path}' 2>/dev/null"],
-            capture_output=True,
-        ).stdout
+        if vcat_ios.is_ios_device(device_id):
+            try:
+                out = vcat_ios.read_file(device_id, path)
+            except Exception as e:
+                logger.debug(f"[ios] no test_summary.json at {path}: {e}")
+                out = b""
+        else:
+            out = subprocess.run(
+                ["adb", "-s", device_id, "exec-out", f"cat '{path}' 2>/dev/null"],
+                capture_output=True,
+            ).stdout
         if not out.strip():
             return jsonify({"status": "error", "message": "No summary on device"}), 404
         data = json.loads(out.decode("utf-8", errors="replace"))
@@ -1615,6 +1708,25 @@ def api_device_test_summary(session_id, device_id, path):
 @app.route("/api/device/test_results_files", methods=["GET"])
 @require_valid_session_device_and_path
 def api_device_test_results_files(session_id, device_id, path):
+
+    if vcat_ios.is_ios_device(device_id):
+        try:
+            entries = []
+            for f in vcat_ios.list_files(device_id, path):
+                match = re.search(r"(\d{10,})", f["name"])
+                stamp = int(match.group(1)) / 1000.0 if match else f["mtime"]
+                entries.append({
+                    "path": f["path"],
+                    "filename": f["name"],
+                    "date": datetime.fromtimestamp(stamp).strftime("%m/%d/%Y, %I:%M:%S %p")
+                    if stamp else "",
+                    "size": f["size"],
+                })
+            entries.sort(key=lambda e: e["filename"], reverse=True)
+            return jsonify(entries)
+        except Exception as e:
+            app.logger.error(f"[{device_id}] Failed to list iOS test results in {path}: {e}")
+            return jsonify({"error": "Failed to list test result files"}), 500
 
     try:
         # `ls -l` so we get file sizes; toybox format is:
@@ -1691,6 +1803,8 @@ def _run_info(telemetry) -> dict:
         "soc_manufacturer": getattr(di, "soc_manufacturer", "") or "",
         "soc_model": getattr(di, "soc", "") or "",
         "android_version": getattr(di, "android_version", "") or "",
+        "platform": getattr(di, "platform", "") or "android",
+        "os_version": getattr(di, "os_version", "") or "",
         "vcat_version": getattr(si, "vcat_version", "") or "",
         "playlist": getattr(si, "playlist", "") or "",
         "playlist_id": getattr(si, "playlist_id", "") or "",
@@ -1717,6 +1831,15 @@ def _core_classes(telemetry) -> dict:
         f"core{c.core_id}": "small" if c.frequency_mhz == smallest else "large"
         for c in clocked
     }
+
+
+def _battery_temp_series(battery_data) -> list:
+    """Battery temperature points, or [] when the log never recorded it. iOS logs
+    leave battery.temperature blank (read as 0), and a flat 0 °C line would look
+    like a measurement; no real run sits at exactly 0 the whole time."""
+    if not any(e.battery_temp for e in battery_data):
+        return []
+    return [{"elapsed_time": e.elapsed_time, "temp": e.battery_temp} for e in battery_data]
 
 
 def _test_conditions(telemetry) -> dict:
@@ -1776,10 +1899,7 @@ def build_ai_telemetry_response(telemetry, device_id: str) -> dict:
                 {"elapsed_time": e.elapsed_time, "frequencies": e.frequencies}
                 for e in telemetry.cpu_freq
             ],
-            "battery_temp": [
-                {"elapsed_time": e.elapsed_time, "temp": e.battery_temp}
-                for e in telemetry.battery_data
-            ],
+            "battery_temp": _battery_temp_series(telemetry.battery_data),
             "system_thermal": [
                 {"elapsed_time": e.elapsed_time, "status": e.status}
                 for e in telemetry.system_thermal_status
@@ -1807,10 +1927,7 @@ def build_telemetry_response(telemetry, device_id: str) -> dict:
                 {"elapsed_time": entry.elapsed_time, "level": entry.level}
                 for entry in telemetry.battery_data
             ],
-            "battery_temp": [
-                {"elapsed_time": entry.elapsed_time, "temp": entry.battery_temp}
-                for entry in telemetry.battery_data
-            ],
+            "battery_temp": _battery_temp_series(telemetry.battery_data),
             "system_thermal": [
                 {"elapsed_time": e.elapsed_time, "status": e.status}
                 for e in sts

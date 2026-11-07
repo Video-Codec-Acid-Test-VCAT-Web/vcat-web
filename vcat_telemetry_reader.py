@@ -112,28 +112,53 @@ def parse_int(value) -> int:
     return int(float(value))  # Accepts "123.0" as valid
 
 
-# The app logs battery.level as a 0-1 fraction (whole-percent granularity), while
-# the ADB worker reads `dumpsys battery` level:, which is already 0-100.
-# BatteryEntry.level is a percentage, so scale the logged fraction on the way in.
-def _fraction_to_percent(value) -> float:
-    return round(parse_float(value) * 100, 2)
+def _blank(value) -> bool:
+    return value is None or str(value).strip() == ""
 
 
-def _read_battery_row(elapsed_time: float, row: dict) -> BatteryEntry:
+def _int_or_zero(value) -> int:
+    """iOS logs leave columns the platform can't measure (charge counter, battery
+    current/temperature, per-core clocks) empty rather than omitting them."""
+    if _blank(value):
+        return 0
+    try:
+        return parse_int(value)
+    except (ValueError, TypeError):
+        return 0
+
+
+def _float_or_zero(value) -> float:
+    return 0.0 if _blank(value) else parse_float(value)
+
+
+# BatteryEntry.level is a percentage (the ADB worker reads `dumpsys battery`
+# level:, which is 0-100). Android logs write battery.level as a 0-1 fraction;
+# iOS logs currently write 0-100. Pick the scale per file from the data rather
+# than by platform, so it stays right when the iOS log format catches up.
+def _battery_level_scale(rows: list[dict]) -> float:
+    for row in rows:
+        v = row.get("battery.level")
+        if not _blank(v) and parse_float(v) > 1.0:
+            return 1.0
+    return 100.0
+
+
+def _read_battery_row(elapsed_time: float, row: dict, level_scale: float = 100.0) -> BatteryEntry:
     return BatteryEntry(
         elapsed_time=elapsed_time,
-        level=_fraction_to_percent(row.get("battery.level")),
-        current_ma=parse_float(row.get("battery.milliamps")),
-        charge_count=parse_int(row.get("battery.charge_counter")),
-        battery_temp=parse_float(row.get("battery.temperature")),
+        level=round(_float_or_zero(row.get("battery.level")) * level_scale, 2),
+        current_ma=_float_or_zero(row.get("battery.milliamps")),
+        charge_count=_int_or_zero(row.get("battery.charge_counter")),
+        battery_temp=_float_or_zero(row.get("battery.temperature")),
     )
 
 
 def _read_cpu_freqs(elapsed_time: float, row: dict) -> CpuFreguencyEntry:
+    # Blank clocks (iOS exposes none) are left out rather than plotted as 0 MHz.
     freqs = {
         key.split(".")[-1]: parse_int(value)
         for key, value in row.items()
-        if key.startswith("cpu.freq")
+        if key.startswith("cpu.freq") and not _blank(value)
     }
 
     return CpuFreguencyEntry(elapsed_time=elapsed_time, frequencies=freqs)
@@ -144,11 +169,11 @@ def _read_cpu_usages(elapsed_time: float, row: dict) -> CpuUsageEntry:
 
     for key, value in row.items():
         if key == "cpu.usage.total":
-            usage["cpu"] = parse_float(value)
+            usage["cpu"] = _float_or_zero(value)
         elif key.startswith("cpu.usage."):
             suffix = key.split(".")[-1]
             if suffix != "total":
-                usage[f"cpu{suffix}"] = parse_float(value)
+                usage[f"cpu{suffix}"] = _float_or_zero(value)
 
     if "cpu" not in usage:
         raise ValueError("Missing 'cpu.usage.total' (mapped to 'cpu')")
@@ -223,7 +248,7 @@ def _read_proc_time_ns(elapsed_time: float, row: dict, key: str) -> ProcTimeNs:
 
 
 def _read_system_thermal(elapsed_time: float, row: dict) -> SystemThermalStatus:
-    # Android thermal status (0-5). Missing/unparseable -> 0.
+    # Android thermal status (0-5). Missing/unparseable (iOS logs "NONE") -> 0.
     value = row.get("system.thermal_status")
     if value is None or value == "":
         return SystemThermalStatus(elapsed_time=elapsed_time, status=0)
@@ -237,6 +262,17 @@ def _read_timestamp(row) -> int:
     return int(
         float(row["test.timestamp"])
     )  # Handles integers and float strings like "1716308013.245"
+
+
+# iOS logs are still on their own header numbering (header_version 1) until the
+# Android log changes are merged into the iOS app, so the Android minimum of 2
+# only applies to Android logs.
+_MIN_HEADER_VERSION = {"android": 2, "ios": 1}
+
+
+def _check_header_version(header_version: int, device_info: DeviceInfo) -> None:
+    if header_version < _MIN_HEADER_VERSION.get(device_info.platform, 2):
+        raise ValueError("Missing or unsupported header version")
 
 
 def identify_blob_type(blob: dict) -> Optional[str]:
@@ -264,15 +300,15 @@ def read_telemetry_data(session_id, telemetry_file) -> VcatdTelemetryData:
     rows, header_version, device_info, session_info, test_conditions = _read_telemetry_dicts(telemetry_file)
 
     # handle unsupported versions of header
-    if header_version < 2:
-        raise ValueError("Missing or unsupported header version")
+    _check_header_version(header_version, device_info)
+    level_scale = _battery_level_scale(rows)
 
     start_time = _read_timestamp(rows[0])
 
     for row in rows:
         cur_time = _read_timestamp(row)
         elapsed_time = (cur_time - start_time) / 1000.0
-        battery_data.append(_read_battery_row(elapsed_time, row))
+        battery_data.append(_read_battery_row(elapsed_time, row, level_scale))
         cpu_freq.append(_read_cpu_freqs(elapsed_time, row))
         cpu_usage.append(_read_cpu_usages(elapsed_time, row))
         frame_drops.append(_read_frame_drops(elapsed_time, row))
@@ -350,15 +386,15 @@ def read_ai_telemetry_data(session_id, telemetry_file) -> VcataiTelemetryData:
 
     rows, header_version, device_info, session_info, test_conditions = _read_telemetry_dicts(telemetry_file)
 
-    if header_version < 2:
-        raise ValueError("Missing or unsupported header version")
+    _check_header_version(header_version, device_info)
+    level_scale = _battery_level_scale(rows)
 
     start_time = _read_timestamp(rows[0])
 
     for row in rows:
         cur_time = _read_timestamp(row)
         elapsed_time = (cur_time - start_time) / 1000.0
-        battery_data.append(_read_battery_row(elapsed_time, row))
+        battery_data.append(_read_battery_row(elapsed_time, row, level_scale))
         cpu_freq.append(_read_cpu_freqs(elapsed_time, row))
         cpu_usage.append(_read_cpu_usages(elapsed_time, row))
         gpu = _read_gpu_usage(elapsed_time, row)

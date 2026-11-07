@@ -63,7 +63,7 @@
            font-size: 20px;
            background: transparent;
            display: none;
-         "> 🚫 <strong>No Android device found</strong><br /> Connect a device to start a live session, or open a previously saved session file.<br />
+         "> 🚫 <strong>No device connected</strong><br /> Connect an Android device to start a live session, connect an iOS device to browse its logs, or open a saved log file.<br />
                 <button type="button" onclick="document.getElementById('load-file').click()" style="
                     margin-top: 18px;
                     padding: 10px 18px;
@@ -245,7 +245,11 @@
         <div id="compare-picker-modal" class="modal-overlay">
             <div class="modal-content" style="top: 12%; left: 50%; transform: translateX(-50%); min-width: 520px;">
                 <span class="modal-close" onclick="closeComparePicker()">&times;</span>
-                <div style="font-weight: bold; margin-bottom: 10px;">Compare with a file on the device</div>
+                <div style="font-weight: bold; margin-bottom: 10px;">Compare with a file on a device</div>
+                <div style="margin-bottom: 10px;">
+                    <label for="compare-picker-device">Device:</label>
+                    <select id="compare-picker-device" style="min-width: 260px; margin-left: 6px;"></select>
+                </div>
                 <div class="list-scroll" style="max-height: 50vh; overflow-y: auto;">
                     <table class="file-table" style="width: 100%;">
                         <thead>
