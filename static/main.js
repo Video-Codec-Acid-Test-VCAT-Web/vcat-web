@@ -318,29 +318,394 @@ async function saveLiveSession() {
   }
 }
 
-// Browse to a session CSV, upload it to the server, then open it (no device needed).
+// Browse to session files, upload them to the server, then open them (no device
+// needed): one file as its own tab, several as a comparison.
 async function handleLoadFile(input) {
-  const file = input.files && input.files[0];
+  const files = Array.from(input.files || []);
   input.value = ""; // allow re-picking the same file
-  if (!file) return;
-  try {
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await fetch(`/api/vcat_monitor/upload_session?session=${session_token}`, {
-      method: "POST",
-      body: fd,
-    });
-    const data = await res.json();
-    if (data.status !== "ok") return alert(`Load failed: ${data.message || "error"}`);
+  if (!files.length) return;
+  const staged = await Promise.all(files.map(async file => {
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch(`/api/vcat_monitor/upload_session?session=${session_token}`, {
+        method: "POST",
+        body: fd,
+      });
+      return { file: file.name, data: await res.json() };
+    } catch (err) {
+      console.error("Load failed:", file.name, err);
+      return { file: file.name, data: { status: "error", message: "upload failed" } };
+    }
+  }));
+  openStagedFiles(staged);
+}
 
-    // An exported spreadsheet carries its source logs verbatim; the server unpacks
-    // them, so one workbook reopens as the session (or comparison) it came from.
+// Open what the server staged (upload_session or local/open), one entry per
+// picked file: [{file, data}]. A single CSV opens as a session tab; anything that
+// adds up to more than one log opens as a comparison.
+function openStagedFiles(staged) {
+  const failed = staged.filter(s => s.data?.status !== "ok");
+  if (failed.length) {
+    alert(`${failed.length === staged.length ? "Load failed" : "Some files could not be opened"}:\n\n` +
+          failed.map(f => `${f.file}: ${f.data?.message || "error"}`).join("\n"));
+  }
+  const ok = staged.filter(s => s.data?.status === "ok").map(s => s.data);
+  if (!ok.length) return;
+
+  // A single workbook keeps its own handling (one log, or the comparison it was
+  // exported from). Picked together with other files, its logs join the set.
+  if (ok.length === 1) {
+    const data = ok[0];
+    if (data.kind === "project") return openProject(data);
     if (data.kind === "workbook") return openUnpackedWorkbook(data.logs || []);
+    return loadSavedSession(data.name, data.app);
+  }
 
-    loadSavedSession(data.name, data.app);
+  // A project picked along with other files contributes its logs (and their
+  // labels); its title and view only apply when it is opened on its own.
+  ok.filter(d => d.kind === "project").forEach(d => applyProjectLabels(d.logs || []));
+  const logs = ok.flatMap(data => data.kind === "workbook" || data.kind === "project"
+    ? (data.logs || [])
+    : [{ name: data.name, label: data.name, app: data.app }]);
+  openLogsAsComparison(logs);
+}
+
+// Stage a host file picked in the local browser. Returns the server's response.
+async function stageLocalFile(path) {
+  const res = await fetch(
+    `/api/local/open?session=${session_token}&path=${encodeURIComponent(path)}`,
+    { method: "POST" });
+  return res.json();
+}
+
+// Open Local File: our own folder browser (it can show what each log is), with
+// the browser's native dialog as the fallback when the page isn't on the host.
+// Picking more than one file opens them as a comparison.
+async function openLocalFile() {
+  const picked = await browseLocalFiles("Open local file", [".csv", ".xlsx", ".xlsm", ".vcatproj"],
+                                        { multi: true });
+  if (picked === LOCAL_BROWSE_NATIVE) return document.getElementById("load-file").click();
+  if (!picked || !picked.length) return;
+  const staged = await Promise.all(picked.map(async path => {
+    const file = path.replace(/^.*[\\/]/, "");
+    try {
+      return { file, data: await stageLocalFile(path) };
+    } catch (err) {
+      console.error("Load failed:", path, err);
+      return { file, data: { status: "error", message: "load failed" } };
+    }
+  }));
+  openStagedFiles(staged);
+}
+
+// ---- Local folder browser --------------------------------------------------------
+// Lists one host folder at a time through the server. A folder holding
+// test_summary.json (a copied test_results folder) shows each log as the run it
+// recorded, the same line the device Test Results view uses; any other folder
+// shows plain file names.
+const LOCAL_BROWSE_NATIVE = "__native__";
+let _localBrowseFinish = null;
+// Kept across opens so the browser comes back sorted the way it was left.
+let localBrowseSort = { key: "date", desc: true };
+
+function closeLocalBrowser() {
+  if (_localBrowseFinish) _localBrowseFinish(null);
+}
+
+// Resolves to the picked file's host path, null on cancel, or LOCAL_BROWSE_NATIVE
+// when the native dialog should be used instead. With {multi: true} it resolves
+// to an array of paths: click selects a file, Cmd/Ctrl-click toggles it,
+// Shift-click extends the selection, and Open (or a double-click) picks them.
+function browseLocalFiles(title, exts, { multi = false } = {}) {
+  const modal = document.getElementById("local-browser-modal");
+  const body = document.getElementById("local-browser-body");
+  const head = document.getElementById("local-browser-head");
+  const pathField = document.getElementById("local-browser-path");
+  const upBtn = document.getElementById("local-browser-up");
+  const dlBtn = document.getElementById("local-browser-downloads");
+  const nativeBtn = document.getElementById("local-browser-native");
+  const openBtn = document.getElementById("local-browser-open");
+  const hint = document.getElementById("local-browser-hint");
+  if (!modal) return Promise.resolve(LOCAL_BROWSE_NATIVE);
+  document.getElementById("local-browser-title").textContent = title;
+
+  return new Promise(resolve => {
+    let generation = 0;
+    let current = null;
+    // Multi mode: selected file paths (in the current folder) and the anchor row
+    // for Shift-click ranges. Moving to another folder clears both.
+    let selected = new Set();
+    let anchor = null;
+    let shownFiles = [];  // file entries in display order, for Shift ranges
+
+    const syncSelection = () => {
+      body.querySelectorAll("tr[data-path]").forEach(tr =>
+        tr.classList.toggle("selected", selected.has(tr.dataset.path)));
+      if (!openBtn) return;
+      openBtn.disabled = selected.size === 0;
+      openBtn.textContent = selected.size > 1 ? `Compare ${selected.size}` : "Open";
+    };
+    const pickSelected = () => {
+      if (!selected.size) return;
+      // Keep the listing's order, so the comparison's columns match what was shown.
+      finish(shownFiles.map(f => f.path).filter(p => selected.has(p)));
+    };
+    const clickFile = (item, e) => {
+      if (!multi) return finish(item.path);
+      const paths = shownFiles.map(f => f.path);
+      if (e.shiftKey && anchor && paths.includes(anchor)) {
+        const [a, b] = [paths.indexOf(anchor), paths.indexOf(item.path)].sort((x, y) => x - y);
+        if (!(e.metaKey || e.ctrlKey)) selected.clear();
+        paths.slice(a, b + 1).forEach(p => selected.add(p));
+      } else if (e.metaKey || e.ctrlKey) {
+        if (selected.has(item.path)) selected.delete(item.path);
+        else selected.add(item.path);
+        anchor = item.path;
+      } else {
+        selected = new Set([item.path]);
+        anchor = item.path;
+      }
+      syncSelection();
+    };
+
+    const finish = (val) => {
+      _localBrowseFinish = null;
+      generation++;  // drop any listing still in flight
+      modal.style.display = "none";
+      resolve(val);
+    };
+    if (_localBrowseFinish) _localBrowseFinish(null);
+    _localBrowseFinish = finish;
+
+    const message = (text, color = "#aaa") => {
+      body.innerHTML = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.style.color = color;
+      td.textContent = text;
+      tr.appendChild(td);
+      body.appendChild(tr);
+    };
+
+    async function show(path) {
+      const mine = ++generation;
+      message("Loading…");
+      let data;
+      try {
+        const res = await fetch(`/api/local/browse?session=${session_token}` +
+          (path ? `&path=${encodeURIComponent(path)}` : ""));
+        data = await res.json();
+        if (mine !== generation) return;
+        // Not on the host: the server won't list its folders, so use the native dialog.
+        if (data.code === "not_local") return finish(LOCAL_BROWSE_NATIVE);
+      } catch (err) {
+        if (mine !== generation) return;
+        console.error("Local browse failed:", err);
+        return message("Could not list that folder.", "red");
+      }
+      if (data.status !== "ok") {
+        if (current) pathField.value = current.path;
+        return message(data.message || "Could not list that folder.", "red");
+      }
+      if (data.path !== current?.path) {
+        selected.clear();
+        anchor = null;
+      }
+      render(data);
+    }
+
+    function render(data) {
+      current = data;
+      pathField.value = data.path;
+      upBtn.disabled = !data.parent;
+
+      const byFile = {};
+      (data.summary || []).forEach(e => {
+        const name = String(e.file || "").replace(/^.*[\\/]/, "");
+        if (name) byFile[name] = e;
+      });
+      const haveSummary = Object.keys(byFile).length > 0;
+
+      // One list, folders and files together, so a folder downloaded today sits
+      // with today's files rather than alphabetically above everything.
+      // In a summary folder "date" is when the run started (file times in a
+      // copied folder are just copy times).
+      const entries = [
+        ...data.dirs.map(d => ({ ...d, dir: true, when: d.mtime_ms })),
+        ...data.files
+          .filter(f => exts.some(x => f.filename.toLowerCase().endsWith(x)))
+          .map(f => ({
+            ...f, dir: false, entry: byFile[f.filename],
+            when: Number(byFile[f.filename]?.start_time_ms) || f.mtime_ms,
+          })),
+      ];
+
+      const { key, desc } = localBrowseSort;
+      const cmp = {
+        name: (a, b) => a.filename.localeCompare(b.filename, undefined,
+                                                 { numeric: true, sensitivity: "base" }),
+        date: (a, b) => a.when - b.when,
+        size: (a, b) => (a.size ?? -1) - (b.size ?? -1),
+      }[key] || ((a, b) => a.when - b.when);
+      entries.sort((a, b) => (desc ? -cmp(a, b) : cmp(a, b)) || a.filename.localeCompare(b.filename));
+
+      // Clickable headers; clicking the active one flips the direction. Date
+      // and size start newest/largest first, name starts A→Z.
+      const columns = haveSummary
+        ? [["date", "Run"], ["size", "Size"]]
+        : [["name", "Name"], ["date", "Date"], ["size", "Size"]];
+      head.innerHTML = "";
+      columns.forEach(([k, label]) => {
+        const th = document.createElement("th");
+        if (k === "size") th.className = "size-col";
+        th.style.cursor = "pointer";
+        th.style.userSelect = "none";
+        th.textContent = label + (k === key ? (desc ? " ▼" : " ▲") : "");
+        th.onclick = () => {
+          localBrowseSort = k === key ? { key, desc: !desc } : { key: k, desc: k !== "name" };
+          render(current);
+        };
+        head.appendChild(th);
+      });
+
+      body.innerHTML = "";
+      shownFiles = entries.filter(e => !e.dir);
+      entries.forEach(item => {
+        const tr = document.createElement("tr");
+        const size = document.createElement("td");
+        size.className = "size-col";
+        size.textContent = item.dir ? "" : fmtFileSize(item.size);
+        if (haveSummary) {
+          const run = document.createElement("td");
+          // A log (or folder) the summary doesn't cover is shown by name.
+          run.textContent = item.dir ? `📁 ${item.filename}`
+            : item.entry ? summaryLine(item.entry) : item.filename;
+          run.title = item.filename;
+          tr.append(run, size);
+        } else {
+          const name = document.createElement("td");
+          name.textContent = item.dir ? `📁 ${item.filename}` : item.filename;
+          const date = document.createElement("td");
+          date.textContent = item.date || "";
+          tr.append(name, date, size);
+        }
+        if (item.dir) {
+          tr.onclick = () => show(item.path);
+        } else {
+          tr.dataset.path = item.path;
+          tr.onclick = (e) => clickFile(item, e);
+          // Double-click opens just that file (its first click already selected it alone).
+          if (multi) tr.ondblclick = () => finish([item.path]);
+        }
+        body.appendChild(tr);
+      });
+
+      if (!entries.length) message("No folders or log files here.");
+      syncSelection();
+      body.parentElement.parentElement.scrollTop = 0;
+    }
+
+    upBtn.onclick = () => current?.parent && show(current.parent);
+    dlBtn.onclick = () => show(current?.downloads || "~/Downloads");
+    nativeBtn.onclick = () => finish(LOCAL_BROWSE_NATIVE);
+    if (openBtn) {
+      openBtn.style.display = multi ? "" : "none";
+      openBtn.onclick = pickSelected;
+    }
+    if (hint) {
+      hint.textContent = multi
+        ? "⌘/Ctrl- or Shift-click to select several files and compare them" : "";
+    }
+    pathField.onkeydown = (e) => {
+      if (e.key === "Enter") show(pathField.value.trim());
+      else if (e.key === "Escape") finish(null);
+    };
+
+    modal.style.display = "block";
+    show(null);
+  });
+}
+
+// ---- Projects -------------------------------------------------------------------
+// A .vcatproj holds every log of a report plus its settings (see the server's
+// "Projects" notes for the format). Saving sends the server the sources and
+// settings; it reads the logs itself and returns the one file.
+
+function projectSource(log) {
+  return { app: log.app, kind: "saved", path: log.name, label: log.source_name || log.name };
+}
+
+// Labels are stored against each log's staged copy, the same way an edit is.
+function applyProjectLabels(logs) {
+  logs.forEach(l => { if (l.label) setCustomRunName(projectSource(l), l.label); });
+}
+
+function openProject(data) {
+  const logs = data.logs || [];
+  const project = data.project || {};
+  if (!logs.length) return alert("That project has no logs in it.");
+  applyProjectLabels(logs);
+
+  if (logs.length === 1) return loadSavedSession(logs[0].name, logs[0].app);
+
+  const sources = logs.map(projectSource);
+  setReportTitle(sources, String(project.title || "").trim());
+  const view = project.view || {};
+  if (view.mode === "combined" || view.mode === "side") compareViewPref.mode = view.mode;
+  if (COMBINED_SMOOTHING.some(([v]) => v === view.smoothing_s)) {
+    compareViewPref.smooth = view.smoothing_s;
+  }
+  saveCompareViewPref();
+
+  const app = sources[0].app;
+  if (sources.some(src => src.app !== app)) {
+    return alert("That project mixes vcat-d and vcat-ai logs, which can't be compared.");
+  }
+  ensureAppTab(app);
+  showAppTab(app);
+  showNoDeviceUI(false);
+  return openCompareTab(sources, [], { newTab: true });
+}
+
+async function saveProject(tabId) {
+  const ctx = exportContextFor(tabId);
+  if (!ctx || ctx.data.some(d => !d)) return;
+  const { sources, data } = ctx;
+  const st = compareStateByTabId[tabId];
+
+  const opts = await promptExportOptions(
+    reportFilenameStem(ctx.app, data), "vcatproj", reportTitleFor(tabId));
+  if (!opts) return;
+  const { filename, title } = opts;
+  const names = compareRunNames(sources, data);
+  const deviceNow = document.getElementById("device")?.value || "";
+
+  try {
+    const res = await fetch(`/api/vcat_monitor/save_project?session=${session_token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: filename.replace(/\.vcatproj$/i, ""),
+        app: ctx.app,
+        title,
+        view: { mode: st?.view || compareViewPref.mode, smoothing_s: compareViewPref.smooth },
+        runs: sources.map((src, i) => ({
+          kind: src.kind, path: src.path, label: src.label, app: src.app,
+          device: src.device || deviceNow, name: names[i],
+        })),
+      }),
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { msg = (await res.json()).message || msg; } catch (e) { /* not json */ }
+      return alert(`Could not save the project:\n\n${msg}`);
+    }
+    downloadBlob(await res.blob(), filename);
   } catch (err) {
-    console.error("Load failed:", err);
-    alert("Load failed.");
+    console.error("Project save failed:", err);
+    alert("Project save failed.");
   }
 }
 
@@ -352,10 +717,17 @@ function openUnpackedWorkbook(logs) {
   if (!logs.length) return alert("That spreadsheet had no log sheets to open.");
 
   if (logs.length === 1) return loadSavedSession(logs[0].name, logs[0].app);
+  return openLogsAsComparison(logs, "That workbook mixes");
+}
 
+// Open several staged logs ([{name, label, app}]) as one comparison. vcat-d and
+// vcat-ai logs record different metrics, so a mixed set opens the first log on
+// its own rather than failing.
+function openLogsAsComparison(logs, mixedLead = "Those files mix") {
+  if (logs.length === 1) return loadSavedSession(logs[0].name, logs[0].app);
   const app = logs[0].app;
   if (logs.some(l => l.app !== app)) {
-    alert(`That workbook mixes vcat-d and vcat-ai logs, which can't be compared ` +
+    alert(`${mixedLead} vcat-d and vcat-ai logs, which can't be compared ` +
           `side by side. Opening "${logs[0].label}" on its own.`);
     return loadSavedSession(logs[0].name, logs[0].app);
   }
@@ -365,7 +737,7 @@ function openUnpackedWorkbook(logs) {
   showNoDeviceUI(false);
   return openCompareTab(logs.map(l => ({
     app, kind: "saved", path: l.name, label: l.label || l.name,
-  })));
+  })), [], { newTab: true });
 }
 
 // Add an app-rail tab if it's missing (so Load works with no device connected).
@@ -719,7 +1091,7 @@ function handleConnectClick(source, saved = false) {
 
       closeBtn.onclick = (e) => {
         e.stopPropagation(); // prevent tab switching
-        closeTelemetryTab(tabId);
+        closeTabFromButton(tabButton, () => closeTelemetryTab(tabId));
       };
 
       tabButton.appendChild(closeBtn);
@@ -2782,7 +3154,7 @@ function openAiLogFile(filePath, saved = false) {
     close.style.marginLeft = "8px";
     close.style.cursor = "pointer";
     close.style.color = "#ccc";
-    close.onclick = (e) => { e.stopPropagation(); closeAiTab(tabId); };
+    close.onclick = (e) => { e.stopPropagation(); closeTabFromButton(btn, () => closeAiTab(tabId)); };
     btn.appendChild(close);
     header.appendChild(btn);
 
@@ -2925,6 +3297,23 @@ const viewStateByTabId = {};
 
 function paneOf(tabId) {
   return document.getElementById(`${tabId}-tab`);
+}
+
+// Close a tab from its ✖ and leave the right tab showing. Closing the tab in view
+// moves to its neighbour (the one to its right, else its left) the same way
+// clicking that neighbour's button does — the show path that lays out and redraws
+// its charts — rather than to Device. Closing a tab in the background leaves the
+// one in view alone. `closeFn` removes the tab (and may switch to Device; this
+// overrides that).
+function closeTabFromButton(btn, closeFn) {
+  const header = btn.parentElement;
+  const wasActive = btn.classList.contains("active-tab") || btn.classList.contains("active");
+  const current = header && [...header.children].find(b =>
+    b !== btn && (b.classList.contains("active-tab") || b.classList.contains("active")));
+  const neighbor = btn.nextElementSibling || btn.previousElementSibling;
+  closeFn();
+  const target = wasActive ? neighbor : current;
+  if (target && target.isConnected) target.click();
 }
 
 function tabIdFromNode(node) {
@@ -3103,11 +3492,64 @@ function exportContextFor(tabId) {
 }
 
 // Toolbar buttons in the shared telemetry template resolve their own tab.
+// ---- Save As menu -------------------------------------------------------------
+// One "Save As ▾" button whose menu holds the exports. Items carry data-export,
+// so updateExportButtons enables/disables them as before; the button itself is
+// usable whenever at least one item is.
+function closeSaveAsMenus(except) {
+  document.querySelectorAll(".save-as.open").forEach(el => {
+    if (el !== except) el.classList.remove("open");
+  });
+}
+
+function toggleSaveAs(btn) {
+  const wrap = btn.closest(".save-as");
+  if (!wrap) return;
+  closeSaveAsMenus(wrap);
+  wrap.classList.toggle("open");
+}
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest?.(".save-as")) closeSaveAsMenus();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeSaveAsMenus();
+});
+
+// items: [[kind, label, title, onPick], ...]
+function buildSaveAsMenu(items) {
+  const wrap = document.createElement("span");
+  wrap.className = "save-as";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "cmp-pdf-btn save-as-btn";
+  btn.textContent = "⤓ Save As ▾";
+  btn.title = "Save this comparison as a report or spreadsheet";
+  btn.disabled = true;  // enabled once every column has rendered
+  btn.onclick = () => toggleSaveAs(btn);
+  const menu = document.createElement("div");
+  menu.className = "save-as-menu";
+  items.forEach(([kind, label, title, onPick]) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.dataset.export = kind;
+    item.textContent = label;
+    item.title = title;
+    item.disabled = true;
+    item.onclick = () => { closeSaveAsMenus(); onPick(); };
+    menu.appendChild(item);
+  });
+  wrap.append(btn, menu);
+  return wrap;
+}
+
 function exportFromBtn(btn, kind) {
+  closeSaveAsMenus();
   const tabId = tabIdFromNode(btn);
   if (!tabId) return;
   if (kind === "pdf") exportTabPdf(tabId);
   else if (kind === "html") exportTabHtml(tabId);
+  else if (kind === "project") saveProject(tabId);
   else exportTabSpreadsheet(tabId);
 }
 
@@ -3122,15 +3564,25 @@ function updateExportButtons(tabId) {
   const ctx = exportContextFor(tabId);
   const ready = !!ctx && !ctx.data.some(d => !d);
   const columns = ctx ? ctx.sources.length : 0;
+  // The combined view puts every log on one chart, so its PDF has no column limit.
+  const combined = compareStateByTabId[tabId]?.view === "combined";
 
   pane.querySelectorAll("[data-export]").forEach(btn => {
-    const tooWide = btn.dataset.export === "pdf" && columns > PDF_MAX_COLUMNS;
+    btn.dataset.title ||= btn.title;
+    const tooWide = btn.dataset.export === "pdf" && columns > PDF_MAX_COLUMNS && !combined;
     btn.disabled = !ready || tooWide;
-    if (tooWide) {
-      btn.title =
-        `PDF holds at most ${PDF_MAX_COLUMNS} logs side by side — with ${columns} the ` +
-        `charts are too narrow to read. Save Spreadsheet handles any number.`;
-    }
+    btn.title = tooWide
+      ? `PDF holds at most ${PDF_MAX_COLUMNS} logs side by side — with ${columns} the ` +
+        `charts are too narrow to read. Switch to Combined, or save a Spreadsheet.`
+      : btn.dataset.export === "pdf" && combined
+        ? "Save the combined view — run summary plus every combined chart — as a PDF"
+        : btn.dataset.title;
+  });
+  pane.querySelectorAll(".save-as").forEach(wrap => {
+    const any = [...wrap.querySelectorAll("[data-export]")].some(b => !b.disabled);
+    const btn = wrap.querySelector(".save-as-btn");
+    if (btn) btn.disabled = !any;
+    if (!any) wrap.classList.remove("open");
   });
 }
 
@@ -3194,7 +3646,25 @@ async function handleCompareSelect(select) {
 
 let _localComparePick = null;
 
-function pickLocalCompareFile() {
+async function pickLocalCompareFile() {
+  const picked = await browseLocalFiles("Compare with a local file", [".csv"]);
+  if (picked === LOCAL_BROWSE_NATIVE) return pickNativeCompareFile();
+  if (!picked) return null;
+  try {
+    const data = await stageLocalFile(picked);
+    if (data.status !== "ok") {
+      alert(`Load failed: ${data.message || "error"}`);
+      return null;
+    }
+    return { app: data.app, kind: "saved", path: data.name, label: data.name };
+  } catch (err) {
+    console.error("Compare load failed:", err);
+    alert("Load failed.");
+    return null;
+  }
+}
+
+function pickNativeCompareFile() {
   const input = document.getElementById("compare-file");
   if (!input) return Promise.resolve(null);
   return new Promise(resolve => {
@@ -3397,6 +3867,9 @@ function compareTabIdFor(sources) {
 
 // Two logs read as "a vs b"; more than that would overflow the tab strip.
 function compareTabLabel(sources) {
+  // A titled report is named by its title, which tells two tabs of the same logs apart.
+  const title = reportTitles[reportTitleKey(sources)];
+  if (title) return `⇄ ${title}`;
   if (sources.length === 2) return `⇄ ${sources[0].label} vs ${sources[1].label}`;
   return `⇄ ${sources[0].label} +${sources.length - 1} more`;
 }
@@ -3420,7 +3893,7 @@ async function loadTelemetryFor(src) {
 function removeCompareTab(tabId) {
   const existed = !!document.getElementById(`${tabId}-tab`);
   const st = compareStateByTabId[tabId];
-  (st ? st.sides : []).forEach(sideId => {
+  (st ? [...st.sides, `${tabId}-combined`] : []).forEach(sideId => {
     Object.values(chartsByTabId[sideId] || {}).forEach(c => c && c.destroy && c.destroy());
     delete chartsByTabId[sideId];
   });
@@ -3498,42 +3971,55 @@ function fillCompareDeviceHead(head, payload) {
 function compareToolbar(tabId, sources) {
   const bar = document.createElement("div");
   bar.className = "telemetry-toolbar compare-toolbar";
-  const left = document.createElement("div");
-  left.className = "compare-title";
-  left.textContent = `⇄ ${sources.map(s => s.label).join("  vs  ")}`;
-  left.title = left.textContent;
+  // The log file names used to head this bar; the tab button and the column
+  // heads already name the logs, so the bar is just controls now.
   const right = document.createElement("div");
 
-  const pdf = document.createElement("button");
-  pdf.type = "button";
-  pdf.className = "cmp-pdf-btn";
-  pdf.dataset.export = "pdf";
-  pdf.textContent = "⤓ Save PDF";
-  pdf.title = "Save this comparison — header plus every chart row — as a PDF";
-  pdf.disabled = true;  // enabled once every column has rendered
-  pdf.onclick = () => exportTabPdf(tabId);
-  right.appendChild(pdf);
+  right.appendChild(buildSaveAsMenu([
+    ["html", "HTML Report", "A standalone interactive HTML file (no server or network needed to open it)",
+     () => exportTabHtml(tabId)],
+    ["pdf", "PDF Report", "The summary plus every chart, as a PDF", () => exportTabPdf(tabId)],
+    ["xlsx", "Spreadsheet", "Per-hour battery and temperature tables (.xlsx) for every log, ready to chart",
+     () => exportTabSpreadsheet(tabId)],
+    ["project", "Project", "Every log plus the title, labels and view, in one .vcatproj file " +
+     "that Open Local File reopens", () => saveProject(tabId)],
+  ]));
 
-  const xls = document.createElement("button");
-  xls.type = "button";
-  xls.className = "cmp-pdf-btn cmp-xls-btn";
-  xls.dataset.export = "xlsx";
-  xls.textContent = "⤓ Save Spreadsheet";
-  xls.title = "Save per-hour battery and temperature tables (.xlsx) for every log, ready to chart";
-  xls.disabled = true;  // enabled once every column has rendered
-  xls.onclick = () => exportTabSpreadsheet(tabId);
-  right.appendChild(xls);
+  // Side by side (each log's own charts, one column per log) or Combined (one
+  // chart per metric, one line per log). The choice sticks across comparisons.
+  const view = document.createElement("span");
+  view.className = "cmp-view";
+  [["side", "Side by side"], ["combined", "Combined"]].forEach(([mode, text]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.view = mode;
+    b.textContent = text;
+    b.onclick = () => setCompareView(tabId, mode);
+    view.appendChild(b);
+  });
+  right.appendChild(view);
 
-  const htm = document.createElement("button");
-  htm.type = "button";
-  htm.className = "cmp-pdf-btn cmp-html-btn";
-  htm.dataset.export = "html";
-  htm.textContent = "⤓ Save HTML";
-  htm.title = "Save this comparison as a standalone interactive HTML file " +
-              "(no server or network needed to open it)";
-  htm.disabled = true;  // enabled once every column has rendered
-  htm.onclick = () => exportTabHtml(tabId);
-  right.appendChild(htm);
+  const smooth = document.createElement("label");
+  smooth.className = "cmp-align cmp-smooth";
+  smooth.title = "Time window each combined line is averaged over. CPU frequency is " +
+    "averaged as an RMS, so its curve is a running f_rms.";
+  const smoothSel = document.createElement("select");
+  smoothSel.className = "cmp-smooth-sel";
+  COMBINED_SMOOTHING.forEach(([secs, text]) => {
+    const opt = document.createElement("option");
+    opt.value = String(secs);
+    opt.textContent = text;
+    smoothSel.appendChild(opt);
+  });
+  smoothSel.value = String(compareViewPref.smooth);
+  smoothSel.onchange = () => {
+    compareViewPref.smooth = Number(smoothSel.value);
+    saveCompareViewPref();
+    buildCombinedCharts(tabId);
+  };
+  smooth.append(document.createTextNode("Smoothing "), smoothSel);
+  smooth.style.display = "none";
+  right.appendChild(smooth);
 
   const align = document.createElement("label");
   align.className = "cmp-align";
@@ -3561,7 +4047,7 @@ function compareToolbar(tabId, sources) {
       sel.appendChild(opt);
     });
   right.appendChild(sel);
-  bar.append(left, right);
+  bar.append(right);
   return bar;
 }
 
@@ -3697,9 +4183,671 @@ function applyCompareAlignment(sides, on) {
   });
 }
 
+// ---- Combined comparison view -------------------------------------------------
+// Side by side shows each log's own charts; Combined puts every log on one chart
+// per metric, one colour per log, like the spreadsheet does. Raw per-sample lines
+// from several runs on one axis are unreadable for the noisy metrics (CPU clocks
+// in particular jump between OPPs every sample), so those are smoothed over a
+// time window. Level-like metrics (battery, thermal status) and counts (frame
+// drops, shown as a running total) are drawn as recorded.
+//
+// CPU frequency is smoothed as an RMS, not a mean, so the curve is a running
+// f_rms: each point is sqrt(time-weighted mean of f²) over the window, where f² is
+// the mean square across the cluster's cores at that sample. Taken over the whole
+// run that is exactly the f_rms in the caption, so the curve and the figure under
+// it are the same measure at two time scales. Each log's f_rms is also drawn as a
+// dashed level line in its colour.
+
+const COMBINED_SMOOTHING = [
+  [0, "Off"], [60, "1 min"], [300, "5 min"], [900, "15 min"], [1800, "30 min"],
+];
+// Smoothed curves are resampled to this many points; far more than the plot has
+// pixels, and it keeps several 10-hour logs on one chart responsive.
+const COMBINED_MAX_POINTS = 2000;
+// Run colours, chosen to stay distinct from each other on the dark background.
+const RUN_COLORS = ["#4f9dff", "#ff6b4f", "#3cd070", "#f5c518",
+                    "#c77dff", "#46f0f0", "#ff8fc8", "#bcf60c"];
+
+const compareViewPref = (() => {
+  const def = { mode: "side", smooth: 300 };
+  try {
+    const saved = JSON.parse(localStorage.getItem("vcatCompareView") || "{}");
+    return {
+      mode: saved.mode === "combined" ? "combined" : "side",
+      smooth: COMBINED_SMOOTHING.some(([v]) => v === saved.smooth) ? saved.smooth : def.smooth,
+    };
+  } catch (e) {
+    return def;
+  }
+})();
+
+function saveCompareViewPref() {
+  try { localStorage.setItem("vcatCompareView", JSON.stringify(compareViewPref)); }
+  catch (e) { /* private mode — the choice just won't persist */ }
+}
+
+function runColor(i) {
+  return RUN_COLORS[i % RUN_COLORS.length];
+}
+
+// Time weight of each sample: half the gap to each neighbour, so unevenly spaced
+// samples count for the time they actually stood for (same rule as f_rms).
+function sampleWeights(xs) {
+  const n = xs.length;
+  if (n < 2) return xs.map(() => 1);
+  return xs.map((t, i) => Math.max(0,
+    i === 0 ? xs[1] - xs[0]
+    : i === n - 1 ? xs[n - 1] - xs[n - 2]
+    : (xs[i + 1] - xs[i - 1]) / 2));
+}
+
+// Centred moving average over `windowS` seconds of elapsed time, time-weighted.
+// kind "rms" averages squares and roots the result. Returns [{x, y}] resampled to
+// at most COMBINED_MAX_POINTS. windowS 0 returns the points untouched.
+function smoothSeries(points, windowS, kind) {
+  const pts = points.filter(p => typeof p.y === "number" && Number.isFinite(p.y));
+  if (!windowS || pts.length < 3) return points;
+
+  const xs = pts.map(p => p.x);
+  const w = sampleWeights(xs);
+  const v = pts.map(p => (kind === "rms" ? p.y * p.y : p.y));
+  const half = windowS / 2;
+  const n = pts.length;
+  const stride = Math.max(1, Math.ceil(n / COMBINED_MAX_POINTS));
+
+  const out = [];
+  let lo = 0, hi = 0, num = 0, den = 0;  // window [lo, hi) as running sums
+  for (let i = 0; i < n; i += stride) {
+    while (hi < n && xs[hi] <= xs[i] + half) { num += w[hi] * v[hi]; den += w[hi]; hi++; }
+    while (xs[lo] < xs[i] - half) { num -= w[lo] * v[lo]; den -= w[lo]; lo++; }
+    if (den > 0) {
+      const m = Math.max(0, num / den);  // guard float drift below zero
+      out.push({ x: xs[i], y: kind === "rms" ? Math.sqrt(m) : m });
+    }
+    if (i + stride >= n && i !== n - 1) i = n - 1 - stride;  // always end on the last sample
+  }
+  return out;
+}
+
+// Per-sample cluster value for the combined frequency chart: the RMS across the
+// cluster's cores, so a windowed RMS of it reproduces the cluster f_rms.
+function clusterRmsPoints(freq, keys) {
+  return freq.map(p => {
+    let sq = 0, k = 0;
+    keys.forEach(key => {
+      const f = p.frequencies[key];
+      if (typeof f === "number") { sq += f * f; k++; }
+    });
+    return { x: p.elapsed_time, y: k ? Math.sqrt(sq / k) : null };
+  });
+}
+
+function clusterKeysOf(td, cluster) {
+  const freq = (td && td.cpu_freq) || [];
+  if (!freq.length) return { freq, keys: [] };
+  const split = splitCoreKeys(coreKeysOf(freq), td.core_classes, freq);
+  return { freq, keys: cluster === "small" ? split.small : split.large };
+}
+
+function pointsOf(series, fn) {
+  return (series || []).map(p => ({ x: p.elapsed_time, y: fn(p) }));
+}
+
+function runningTotal(series, key) {
+  let total = 0, seen = false;
+  const out = (series || []).map(p => {
+    if (typeof p[key] === "number") { total += p[key]; seen = true; }
+    return { x: p.elapsed_time, y: total };
+  });
+  return seen ? out : [];
+}
+
+// One entry per combined chart. `points(td)` gives one log's [{x, y}] (empty if
+// the log has no such data); `smooth` is how it is averaged when smoothing is on.
+function combinedMetricDefs(data) {
+  const anySmall = data.some(d => clusterKeysOf(d.telemetry_data, "small").keys.length);
+  const freqDef = (cluster, title) => ({
+    key: `freq-${cluster}`, title, yLabel: "CPU Frequency (MHz)", smooth: "rms", frms: cluster,
+    points: td => {
+      const { freq, keys } = clusterKeysOf(td, cluster);
+      return keys.length ? clusterRmsPoints(freq, keys) : [];
+    },
+  });
+  return [
+    { key: "battery", title: "Battery Level (%)", yLabel: "Battery Level (%)", yMax: 100,
+      points: td => pointsOf(td.battery, p => p.level) },
+    { key: "batteryTemp", title: "Battery Temperature (°C)", yLabel: "Battery Temp (°C)",
+      smooth: "mean", points: td => pointsOf(td.battery_temp, p => p.temp) },
+    { key: "thermal", title: "System Thermal Status (0–5)", yLabel: "Thermal status",
+      yMax: 5, stepped: true, points: td => pointsOf(td.system_thermal, p => p.status) },
+    { key: "frameDrops", title: "Frame Drops (running total)", yLabel: "Dropped frames",
+      points: td => runningTotal(td.frame_drops, "delta_framedrops") },
+    { key: "keyframe", title: "Dropped to Keyframe (running total)", yLabel: "Keyframe resyncs",
+      points: td => runningTotal(td.frame_drops, "dropped_to_keyframe") },
+    freqDef("large", anySmall ? "CPU Frequency - Large Cores (MHz)" : "CPU Frequency (MHz)"),
+    ...(anySmall ? [freqDef("small", "CPU Frequency - Small Cores (MHz)")] : []),
+    { key: "cpu", title: "CPU Usage - Total (%)", yLabel: "CPU Usage (%)", smooth: "mean",
+      points: td => pointsOf(td.cpu_usage, p => p.cpu ?? null) },
+    { key: "gpu", title: "GPU Usage (%)", yLabel: "GPU (%)", smooth: "mean",
+      points: td => pointsOf(td.gpu_usage, p => p.gpu ?? null) },
+    { key: "inference", title: "Inference Time (ms)", yLabel: "Inference (ms)", smooth: "mean",
+      points: td => pointsOf(td.infTimeNs, p => p.value_ns / 1e6) },
+    { key: "frameProc", title: "Frame Processing Time (ms)", yLabel: "Frame proc (ms)",
+      smooth: "mean", points: td => pointsOf(td.frameProcTime, p => p.value_ns / 1e6) },
+    { key: "appMemory", title: "App Memory (MB)", yLabel: "App Used (MB)", smooth: "mean",
+      points: td => pointsOf(td.app_memory, p => p.used_kb / 1024) },
+    { key: "sysMemory", title: "System Memory Used (MB)", yLabel: "System Used (MB)",
+      smooth: "mean", points: td => pointsOf(td.system_memory, p => p.used_kb / 1024) },
+  ];
+}
+
+// Tooltip mode for the combined charts: each log's sample nearest the cursor's
+// time. Chart.js's "index" mode assumes every dataset shares one x array, which
+// separate logs never do; "x" mode returns every point under a pixel column.
+if (typeof Chart !== "undefined") {
+  Chart.Interaction.modes.vcatPerRun = function (chart, e) {
+    const pos = Chart.helpers.getRelativePosition(e, chart);
+    const xScale = chart.scales.x;
+    if (!xScale || pos.x < chart.chartArea.left || pos.x > chart.chartArea.right) return [];
+    const t = xScale.getValueForPixel(pos.x);
+    const slack = (xScale.max - xScale.min) / 100;
+    const items = [];
+    chart.data.datasets.forEach((ds, di) => {
+      if (ds.refLine || !chart.isDatasetVisible(di)) return;
+      const d = ds.data;
+      if (!d.length || t < d[0].x - slack || t > d[d.length - 1].x + slack) return;
+      let a = 0, b = d.length - 1;
+      while (b - a > 1) {
+        const m = (a + b) >> 1;
+        if (d[m].x < t) a = m; else b = m;
+      }
+      const idx = Math.abs(d[a].x - t) <= Math.abs(d[b].x - t) ? a : b;
+      if (typeof d[idx].y !== "number") return;
+      const element = chart.getDatasetMeta(di).data[idx];
+      if (element) items.push({ element, datasetIndex: di, index: idx });
+    });
+    return items;
+  };
+}
+
+// ---- Run names --------------------------------------------------------------------
+// Each run is named after its decoder by default (comparisonSeriesLabels). The
+// name can be edited in the combined summary; an edit is kept per log (keyed by
+// where the log came from), so it survives adding a column, reopening the same
+// logs, and a page reload, and every legend and export picks it up.
+const RUN_NAMES_KEY = "vcatRunNames";
+const customRunNames = (() => {
+  try { return JSON.parse(localStorage.getItem(RUN_NAMES_KEY) || "{}") || {}; }
+  catch (e) { return {}; }
+})();
+
+function runNameKey(src) {
+  return `${src.kind || ""}|${src.device || ""}|${src.path || src.label || ""}`;
+}
+
+function compareRunNames(sources, data) {
+  const defaults = comparisonSeriesLabels(data);
+  return defaults.map((d, i) => (sources[i] && customRunNames[runNameKey(sources[i])]) || d);
+}
+
+// An empty name reverts to the default.
+function setCustomRunName(src, name) {
+  const key = runNameKey(src);
+  if (name) customRunNames[key] = name;
+  else delete customRunNames[key];
+  try { localStorage.setItem(RUN_NAMES_KEY, JSON.stringify(customRunNames)); }
+  catch (e) { /* private mode — the name lasts for this page only */ }
+}
+
+// A comparison's report title, kept per set of logs (in any order) like the run
+// names. No default: until one is set the view shows none and the charts keep
+// their plain metric titles.
+const REPORT_TITLES_KEY = "vcatReportTitles";
+const reportTitles = (() => {
+  try { return JSON.parse(localStorage.getItem(REPORT_TITLES_KEY) || "{}") || {}; }
+  catch (e) { return {}; }
+})();
+
+function reportTitleKey(sources) {
+  return sources.map(runNameKey).sort().join("||");
+}
+
+function reportTitleFor(tabId) {
+  const st = compareStateByTabId[tabId];
+  return st ? reportTitles[reportTitleKey(st.sources)] || "" : "";
+}
+
+function setReportTitle(sources, title) {
+  const key = reportTitleKey(sources);
+  if (title) reportTitles[key] = title;
+  else delete reportTitles[key];
+  try { localStorage.setItem(REPORT_TITLES_KEY, JSON.stringify(reportTitles)); }
+  catch (e) { /* private mode — the title lasts for this page only */ }
+}
+
+// Edit report: the report title, then one name box per run. Saving rebuilds the combined
+// view outright — summary, every chart and its legend, the f_rms captions — so
+// nothing can be left showing an old name. A cleared box goes back to the default.
+function editRunLabels(tabId) {
+  const st = compareStateByTabId[tabId];
+  if (!st || st.data.some(d => !d)) return;
+  document.getElementById("run-labels-modal")?.remove();
+
+  const defaults = comparisonSeriesLabels(st.data);
+  const current = compareRunNames(st.sources, st.data);
+
+  const overlay = document.createElement("div");
+  overlay.id = "run-labels-modal";
+  overlay.className = "modal-overlay";
+  overlay.style.display = "block";
+  const box = document.createElement("div");
+  box.className = "modal-content run-labels-box";
+  const title = document.createElement("div");
+  title.className = "run-labels-title";
+  title.textContent = "Edit report";
+  box.appendChild(title);
+
+  const section = (text) => {
+    const el = document.createElement("div");
+    el.className = "run-labels-section";
+    el.textContent = text;
+    box.appendChild(el);
+  };
+  section("Title");
+  const titleInput = document.createElement("input");
+  titleInput.type = "text";
+  titleInput.className = "run-labels-report-title";
+  titleInput.value = reportTitleFor(tabId);
+  titleInput.placeholder = "No title";
+  titleInput.title = "Shown above the summary and in front of every chart title. Clear it for none.";
+  box.appendChild(titleInput);
+  section("Labels");
+
+  const inputs = st.sources.map((src, i) => {
+    const row = document.createElement("label");
+    row.className = "run-labels-row";
+    const swatch = document.createElement("span");
+    swatch.className = "run-labels-swatch";
+    swatch.style.background = runColor(i);
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = current[i];
+    input.placeholder = defaults[i];
+    input.title = `${src.label}\nClear to use the default: ${defaults[i]}`;
+    row.append(swatch, input);
+    box.appendChild(row);
+    return input;
+  });
+
+  const close = () => overlay.remove();
+  const save = () => {
+    setReportTitle(st.sources, titleInput.value.trim());
+    st.sources.forEach((src, i) => {
+      const name = inputs[i].value.trim();
+      setCustomRunName(src, name === defaults[i] ? "" : name);
+    });
+    close();
+    const tabLabel = document.querySelector(`#${CSS.escape(tabId)}-tab-btn .cmp-tab-label`);
+    if (tabLabel) tabLabel.textContent = compareTabLabel(st.sources);
+    buildCombinedCharts(tabId);
+  };
+
+  const buttons = document.createElement("div");
+  buttons.className = "run-labels-buttons";
+  const reset = document.createElement("button");
+  reset.type = "button";
+  reset.textContent = "Reset to defaults";
+  reset.title = "Clear the title and restore the default labels";
+  reset.onclick = () => {
+    titleInput.value = "";
+    inputs.forEach((inp, i) => { inp.value = defaults[i]; });
+  };
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+  cancel.onclick = close;
+  const ok = document.createElement("button");
+  ok.type = "button";
+  ok.textContent = "Save";
+  ok.onclick = save;
+  const right = document.createElement("span");
+  right.append(cancel, ok);
+  buttons.append(reset, right);
+  box.appendChild(buttons);
+
+  box.onkeydown = (e) => {
+    if (e.key === "Enter") save();
+    else if (e.key === "Escape") close();
+  };
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  titleInput.focus();
+  titleInput.select();
+}
+
+// f_rms per log, under the chart: one coloured entry per log, cluster total, then
+// the floor (min clock), which the total hides.
+function setCombinedFootnote(wrapper, entries) {
+  let el = wrapper.querySelector(".chart-footnote");
+  if (!entries.length) { el?.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "chart-footnote cmb-footnote";
+    wrapper.insertBefore(el, wrapper.querySelector(".chart-zoom"));
+  }
+  el.innerHTML = "";
+  el.appendChild(document.createTextNode("f_rms "));
+  entries.forEach(({ run, name, color, rms }) => {
+    const span = document.createElement("span");
+    span.className = "cmb-rms";
+    span.style.color = color;
+    const floor = rms.min === null ? "" : ` (min ${Math.round(rms.min)})`;
+    // Value kept apart from the name so a rename can rewrite just the name.
+    span.dataset.run = String(run);
+    span.dataset.value = `${Math.round(rms.total)}${floor}`;
+    span.textContent = `${name} ${span.dataset.value}`;
+    el.appendChild(span);
+  });
+}
+
+function buildCombinedCharts(tabId) {
+  const st = compareStateByTabId[tabId];
+  const pane = paneOf(tabId);
+  const grid = pane?.querySelector(".combined-grid");
+  if (!st || !grid || st.data.some(d => !d)) return;
+
+  const chartsId = `${tabId}-combined`;
+  st.builtSmooth = compareViewPref.smooth;
+  Object.values(chartsByTabId[chartsId] || {}).forEach(c => c && c.destroy && c.destroy());
+  chartsByTabId[chartsId] = {};
+  grid.innerHTML = "";
+
+  grid.appendChild(buildCombinedSummary(tabId, st));
+
+  const names = compareRunNames(st.sources, st.data);
+  const reportTitle = reportTitleFor(tabId);
+  const windowS = compareViewPref.smooth;
+  const tds = st.data.map(d => d.telemetry_data || {});
+  const spans = tds.map(td => Math.max(0, ...Object.values(td)
+    .filter(Array.isArray)
+    .map(a => (a.length && typeof a[a.length - 1]?.elapsed_time === "number"
+      ? a[a.length - 1].elapsed_time : 0))));
+  const xMax = Math.max(0, ...spans);
+
+  combinedMetricDefs(st.data).forEach(def => {
+    const perRun = tds.map(td => def.points(td));
+    if (!perRun.some(pts => pts.some(p => typeof p.y === "number"))) return;
+
+    const datasets = [];
+    const rmsEntries = [];
+    perRun.forEach((pts, i) => {
+      if (!pts.length) return;
+      const color = runColor(i);
+      datasets.push({
+        label: names[i],
+        run: i,
+        data: def.smooth ? smoothSeries(pts, windowS, def.smooth) : pts,
+        borderColor: color, backgroundColor: color,
+        borderWidth: 2, tension: 0, pointRadius: 0, stepped: !!def.stepped,
+      });
+      if (def.frms) {
+        const { freq, keys } = clusterKeysOf(tds[i], def.frms);
+        const rms = clusterFrequencyRms(freq, keys);
+        if (rms) {
+          rmsEntries.push({ run: i, name: names[i], color, rms });
+          datasets.push({
+            label: `${names[i]} f_rms`,
+            run: i,
+            refLine: true,
+            data: [{ x: pts[0].x, y: rms.total }, { x: pts[pts.length - 1].x, y: rms.total }],
+            borderColor: color, backgroundColor: color,
+            borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
+          });
+        }
+      }
+    });
+
+    const wrapper = makeChartWrapper("", reportTitle ? `${reportTitle}: ${def.title}` : def.title);
+    wrapper.classList.add("cmb-chart");
+    const canvas = wrapper.querySelector("canvas");
+    canvas.removeAttribute("data-id");
+    grid.appendChild(wrapper);
+
+    // Every log on the longest one's timeline; a soft max, as the per-log charts
+    // use, so the ticks land on whole steps.
+    const opts = chartOptions(def.yLabel, xMax, computeStepSize(xMax));
+    if (def.yMax !== undefined) opts.scales.y.max = def.yMax;
+    opts.interaction = { mode: "vcatPerRun", intersect: false };
+    opts.plugins.legend.labels.filter = (item, chartData) =>
+      !chartData.datasets[item.datasetIndex].refLine;
+    // A log's legend entry hides its f_rms line along with its curve.
+    opts.plugins.legend.onClick = (e, item, legend) => {
+      const ch = legend.chart;
+      const run = ch.data.datasets[item.datasetIndex].run;
+      const show = !ch.isDatasetVisible(item.datasetIndex);
+      ch.data.datasets.forEach((d, di) => { if (d.run === run) ch.setDatasetVisibility(di, show); });
+      ch.update();
+    };
+    opts.plugins.tooltip.filter = item => !item.dataset.refLine;
+    const title = opts.plugins.tooltip.callbacks.title;
+    opts.plugins.tooltip.callbacks.title = items => title(items.slice(0, 1));
+
+    chartsByTabId[chartsId][def.key] = new Chart(canvas.getContext("2d"), {
+      type: "line", data: { datasets }, options: opts,
+    });
+    if (def.frms) setCombinedFootnote(wrapper, rmsEntries);
+  });
+
+  if (!grid.querySelector(".cmb-chart")) {
+    grid.appendChild(document.createTextNode(
+      "None of these logs recorded anything that can be charted together."));
+  }
+  const note = document.createElement("div");
+  note.className = "cmb-note";
+  note.textContent = windowS
+    ? `Smoothed over a ${COMBINED_SMOOTHING.find(([v]) => v === windowS)[1]} window ` +
+      "(battery, thermal status and frame drops are drawn as recorded). CPU frequency " +
+      "is the RMS across the cluster's cores, smoothed as a running RMS; dashed lines " +
+      "are each log's whole-run f_rms."
+    : "Unsmoothed. CPU frequency is the RMS across the cluster's cores at each sample; " +
+      "dashed lines are each log's whole-run f_rms.";
+  grid.appendChild(note);
+}
+
+// ---- Combined view: run summary --------------------------------------------------
+// One table above the combined charts: what each run was (device, codec, decoder,
+// stream, test settings) and what it measured (battery, drops, heat, f_rms), one
+// column per log in run colour. Rows where the runs differ are drawn bright and
+// rows they share are dimmed, so the variable under test stands out.
+
+function fmtBitrate(v) {
+  const n = Number(v);
+  if (!(n > 0)) return "—";  // logs write -1 when the stream didn't declare one
+  return n >= 1e6 ? `${(n / 1e6).toFixed(2)} Mbps` : `${Math.round(n / 1e3)} kbps`;
+}
+
+function seriesValues(series, key) {
+  return (series || []).map(p => p[key]).filter(v => typeof v === "number" && Number.isFinite(v));
+}
+
+function combinedSummaryRows(sources, data) {
+  const dash = v => (v === undefined || v === null || v === "" || Number.isNaN(v) ? "—" : v);
+  const tds = data.map(d => (d && d.telemetry_data) || {});
+  const vids = data.map(d => ((d && d.test_details) || {}).currentTestVideo || {});
+  const conds = data.map(d => (d && d.test_conditions) || {});
+  const infos = data.map(d => (d && d.run_info) || {});
+  const row = (field, fn) => [field, ...data.map((_, i) => dash(fn(i)))];
+
+  // Deliberately short, and in this order: the device, the app build, the stream,
+  // the decoder, then the test conditions. File names (video, log, playlist) are
+  // left out — they are long, already in the tab title, and made the table
+  // wider than a page.
+  const test = [
+    row("Device", i => [infos[i].manufacturer, infos[i].model].filter(Boolean).join(" ")),
+    row("SoC", i => [infos[i].soc_manufacturer, infos[i].soc_model].filter(Boolean).join(" ")),
+    row("OS", i => runOsLabel(infos[i])),
+    row("vcat version", i => infos[i].vcat_version),
+    row("Resolution", i => vids[i].resolution),
+    row("Frame rate", i => (Number(vids[i].framerate) > 0
+      ? `${Number(vids[i].framerate).toFixed(2)} fps` : "")),
+    row("Bitrate", i => fmtBitrate(vids[i].bitrate)),
+    row("Decoder", i => vids[i].videoDecoder),
+    row("Decoder threads", i => (conds[i].threads > 0 ? conds[i].threads : "")),
+    row("Screen brightness", i => (conds[i].screenBrightness > 0 ? conds[i].screenBrightness : "")),
+  ];
+
+  const span = td => Math.max(0, ...Object.values(td).filter(Array.isArray)
+    .map(a => (typeof a.at?.(-1)?.elapsed_time === "number" ? a.at(-1).elapsed_time : 0)));
+  const rms = (i, cluster) => {
+    const { freq, keys } = clusterKeysOf(tds[i], cluster);
+    const r = clusterFrequencyRms(freq, keys);
+    return r ? `${Math.round(r.total)} MHz` : "";
+  };
+  const anySmall = tds.some(td => clusterKeysOf(td, "small").keys.length);
+
+  const results = [
+    row("Battery", i => {
+      const b = seriesValues(tds[i].battery, "level");
+      return b.length ? `${b[0]}% → ${b.at(-1)}%` : "";
+    }),
+    row("Battery drain", i => {
+      const b = seriesValues(tds[i].battery, "level");
+      const hours = span(tds[i]) / HOUR_S;
+      return b.length > 1 && hours > 0 ? `${((b[0] - b.at(-1)) / hours).toFixed(1)} %/h` : "";
+    }),
+    row("Frame drops", i => {
+      const d = seriesValues(tds[i].frame_drops, "delta_framedrops");
+      return d.length ? d.reduce((a, b) => a + b, 0) : "";
+    }),
+    row("Dropped to keyframe", i => {
+      const d = seriesValues(tds[i].frame_drops, "dropped_to_keyframe");
+      return d.length ? d.reduce((a, b) => a + b, 0) : "";
+    }),
+    row("Peak battery temp", i => {
+      const t = seriesValues(tds[i].battery_temp, "temp");
+      return t.length ? `${Math.max(...t).toFixed(1)} °C` : "";
+    }),
+    row("Peak thermal status", i => {
+      const t = seriesValues(tds[i].system_thermal, "status");
+      return t.length ? `${Math.max(...t)} / 5` : "";
+    }),
+    row(anySmall ? "f_rms large cores" : "f_rms", i => rms(i, "large")),
+    ...(anySmall ? [row("f_rms small cores", i => rms(i, "small"))] : []),
+  ];
+  // Drop result rows no log has anything for (vcat-ai has no frame drops, older
+  // logs no keyframe count) rather than showing a row of dashes. The test rows
+  // always show, so every summary reads the same.
+  const filled = r => r.slice(1).some(v => v !== "—");
+  return { test, results: results.filter(filled) };
+}
+
+function buildCombinedSummary(tabId, st) {
+  const names = compareRunNames(st.sources, st.data);
+  const { test, results } = combinedSummaryRows(st.sources, st.data);
+
+  const card = document.createElement("div");
+  card.className = "cmb-summary";
+  const reportTitle = reportTitleFor(tabId);
+  if (reportTitle) {
+    const h = document.createElement("div");
+    h.className = "cmb-report-title";
+    h.textContent = reportTitle;
+    card.appendChild(h);
+  }
+  const table = document.createElement("table");
+
+  // The corner cell, left of the run names, holds the one Edit report button.
+  const head = document.createElement("tr");
+  const corner = document.createElement("th");
+  const edit = document.createElement("button");
+  edit.type = "button";
+  edit.className = "cmb-edit";
+  edit.textContent = "✎ Edit report";
+  edit.title = "Set the report title and rename the runs — used in every chart and export";
+  edit.onclick = () => editRunLabels(tabId);
+  corner.appendChild(edit);
+  head.appendChild(corner);
+  names.forEach((name, i) => {
+    const th = document.createElement("th");
+    th.style.color = runColor(i);
+    th.className = "cmb-name";
+    th.textContent = name;
+    head.appendChild(th);
+  });
+  table.appendChild(head);
+
+  const section = (title, rows) => {
+    if (!rows.length) return;
+    const tr = document.createElement("tr");
+    tr.className = "cmb-summary-section";
+    const td = document.createElement("td");
+    td.colSpan = names.length + 1;
+    td.textContent = title;
+    tr.appendChild(td);
+    table.appendChild(tr);
+    rows.forEach(([field, ...values]) => {
+      const r = document.createElement("tr");
+      if (new Set(values.map(String)).size === 1) r.className = "cmb-same";
+      const th = document.createElement("th");
+      th.textContent = field;
+      r.appendChild(th);
+      values.forEach(v => {
+        const c = document.createElement("td");
+        c.textContent = String(v);
+        c.title = String(v);
+        r.appendChild(c);
+      });
+      table.appendChild(r);
+    });
+  };
+  section("Test", test);
+  section("Results", results);
+
+  card.appendChild(table);
+  return card;
+}
+
+// Switch a comparison between its side-by-side columns and the combined charts.
+function setCompareView(tabId, mode) {
+  const pane = paneOf(tabId);
+  const st = compareStateByTabId[tabId];
+  if (!pane || !st) return;
+  st.view = mode;
+  compareViewPref.mode = mode;
+  saveCompareViewPref();
+
+  const combined = mode === "combined";
+  const sideScroll = pane.querySelector(".compare-scroll:not(.compare-combined)");
+  const combinedScroll = pane.querySelector(".compare-combined");
+  if (sideScroll) sideScroll.style.display = combined ? "none" : "";
+  if (combinedScroll) combinedScroll.style.display = combined ? "" : "none";
+  pane.querySelectorAll(".cmp-view button").forEach(b =>
+    b.classList.toggle("active", b.dataset.view === mode));
+  pane.querySelector(".cmp-smooth")?.style.setProperty("display", combined ? "" : "none");
+  pane.querySelector(".cmp-align:not(.cmp-smooth)")?.style
+    .setProperty("display", combined ? "none" : "");
+  const smoothSel = pane.querySelector(".cmp-smooth-sel");
+  if (smoothSel) smoothSel.value = String(compareViewPref.smooth);
+
+  sizeCompareAreas();
+  updateExportButtons(tabId);
+  if (combined) {
+    const built = Object.keys(chartsByTabId[`${tabId}-combined`] || {}).length;
+    if (!built || st.builtSmooth !== compareViewPref.smooth) {
+      buildCombinedCharts(tabId);
+    }
+    resizeTabCharts(`${tabId}-combined`);
+  } else {
+    st.sides.forEach(resizeTabCharts);
+  }
+}
+
 // `sources` is one descriptor per column (two or more); `cached` supplies already
 // loaded payloads positionally so adding a column does not re-read the others.
-async function openCompareTab(sources, cached = []) {
+// `newTab`: open alongside any tab already showing the same logs (opening files
+// or a project) instead of rebuilding it in place (adding a log to a comparison).
+async function openCompareTab(sources, cached = [], { newTab = false } = {}) {
   const app = sources[0].app;
   const odd = sources.find(s => s.app !== app);
   if (odd) {
@@ -3708,7 +4856,11 @@ async function openCompareTab(sources, cached = []) {
       `they record different metrics.`);
   }
   const host = tabHost(app);
-  const tabId = compareTabIdFor(sources);
+  let tabId = compareTabIdFor(sources);
+  if (newTab) {
+    const base = tabId;
+    for (let k = 2; document.getElementById(`${tabId}-tab`); k++) tabId = `${base}-${k}`;
+  }
   const sides = sources.map((_, i) => `${tabId}-${sideTag(i)}`);
 
   removeCompareTab(tabId);  // re-opening the same set rebuilds it
@@ -3718,6 +4870,7 @@ async function openCompareTab(sources, cached = []) {
   btn.className = host.btnClass;
   btn.title = sources.map(s => s.label).join("  vs  ");
   const label = document.createElement("span");
+  label.className = "cmp-tab-label";
   label.textContent = compareTabLabel(sources);
   btn.appendChild(label);
   const close = document.createElement("span");
@@ -3727,8 +4880,10 @@ async function openCompareTab(sources, cached = []) {
   close.style.cursor = "pointer";
   close.onclick = (e) => {
     e.stopPropagation();
-    removeCompareTab(tabId);
-    host.show(host.home);
+    closeTabFromButton(btn, () => {
+      removeCompareTab(tabId);
+      host.show(host.home);
+    });
   };
   btn.appendChild(close);
   btn.onclick = () => showCompareTab(host, tabId);
@@ -3760,6 +4915,15 @@ async function openCompareTab(sources, cached = []) {
   // rather than squeezing every chart into an unreadable sliver.
   applyCompareColumns([heads, grid], sources.length);
   pane.appendChild(scroller);
+
+  // Combined view: one chart per metric, every log on it. Built on first use.
+  const combined = document.createElement("div");
+  combined.className = "compare-scroll compare-combined";
+  combined.style.display = "none";
+  const combinedGrid = document.createElement("div");
+  combinedGrid.className = "combined-grid";
+  combined.appendChild(combinedGrid);
+  pane.appendChild(combined);
 
   // Charts are built here first (off-screen but laid out, so canvases get a real
   // size) and then moved into the shared grid.
@@ -3796,6 +4960,7 @@ async function openCompareTab(sources, cached = []) {
   sizeCompareAreas();
   sides.forEach(resizeTabCharts);
   applyCompareAlignment(sides, true);
+  setCompareView(tabId, compareViewPref.mode);
 
   updateExportButtons(tabId);
   return tabId;
@@ -3929,7 +5094,7 @@ async function exportTabHtml(tabId) {
   // Same title-per-chart-key mapping the PDF uses, so both exports agree on
   // which metric a row is and in what order the rows run.
   const titleByKey = {};
-  paneOf(tabId)?.querySelectorAll(".chart-wrapper").forEach(w => {
+  paneOf(tabId)?.querySelectorAll(".chart-wrapper:not(.cmb-chart)").forEach(w => {
     const h3 = w.querySelector("h3");
     const canvas = w.querySelector("canvas");
     if (!h3 || !canvas) return;
@@ -3947,7 +5112,7 @@ async function exportTabHtml(tabId) {
   }));
   if (!keys.length) return alert("Nothing to export — no charts have rendered yet.");
 
-  const labels = comparisonSeriesLabels(data);
+  const labels = compareRunNames(sources, data);
   const columns = sources.map((src, i) => ({
     tag: sideTag(i),
     label: src.label,
@@ -3977,7 +5142,7 @@ async function exportTabHtml(tabId) {
     : `VCAT results — ${sources[0].label}`;
 
   const stem = reportFilenameStem(ctx.app, data);
-  const opts = await promptExportOptions(stem, "html");
+  const opts = await promptExportOptions(stem, "html", reportTitleFor(tabId));
   if (!opts) return;
   const { filename, title: reportTitle } = opts;
 
@@ -4279,7 +5444,9 @@ function promptExportOptions(defaultStem, ext, defaultTitle = "") {
 
     modal.style.display = "block";
     nameField.focus();
-    nameField.select();
+    // Select the name but not the extension, so typing a new name keeps ".xlsx"
+    // (or ".html"/".pdf") rather than replacing it.
+    nameField.setSelectionRange(0, defaultStem.length);
     modal._ext = ext;
     modal._suggested = suggested;
   });
@@ -4401,12 +5568,14 @@ function pdfClearTooltip(chart) {
   chart.update("none");
 }
 
-function pdfDrawChart(doc, chart, x, y, w, h) {
+// `finalTooltip` false skips the end-of-run tooltip: on a combined chart the
+// logs end at different times, so one tooltip can't honestly label them all.
+function pdfDrawChart(doc, chart, x, y, w, h, { finalTooltip = true } = {}) {
   doc.setFillColor(PDF_DARK);
   doc.roundedRect(x, y, w, h, 4, 4, "F");
   let activated = false;
   try {
-    activated = pdfActivateFinalTooltip(chart);
+    activated = finalTooltip && pdfActivateFinalTooltip(chart);
     doc.addImage(pdfChartImage(chart), "JPEG", x + 4, y + 4, w - 8, h - 8, undefined, "FAST");
   } catch (err) {
     console.error("chart -> image failed:", err);
@@ -4421,13 +5590,183 @@ function pdfDrawChart(doc, chart, x, y, w, h) {
   }
 }
 
+// ---- PDF of the combined view ----------------------------------------------------
+// Page 1 is the run summary (the table above the combined charts); then the
+// combined charts two to a row, each with its f_rms line underneath. One chart
+// holds every log, so unlike the side-by-side PDF there is no limit on how many
+// logs it can carry.
+function exportCombinedPdf(tabId) {
+  const st = compareStateByTabId[tabId];
+  const jsPDFCtor = window.jspdf && window.jspdf.jsPDF;
+  if (!st || st.data.some(d => !d)) return;
+  if (!jsPDFCtor) {
+    return alert("PDF export needs the jsPDF library, which failed to load.\n" +
+                 "Check the network connection and reload the page.");
+  }
+  const charts = chartsByTabId[`${tabId}-combined`] || {};
+  const keys = Object.keys(charts);
+  if (!keys.length) return alert("Nothing to export — the combined charts haven't rendered yet.");
+
+  const { sources, data } = st;
+  const names = compareRunNames(sources, data);
+  const { test, results } = combinedSummaryRows(sources, data);
+  const doc = new jsPDFCtor({ orientation: "landscape", unit: "pt", format: "a4", compress: true });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 28;
+  const gap = 14;
+  const n = sources.length;
+
+  // --- page 1: summary ---
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(15);
+  doc.setTextColor(PDF_INK);
+  doc.text(reportTitleFor(tabId) || "VCAT result comparison", margin, margin + 6);
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  doc.setTextColor(PDF_MUTED);
+  doc.text(`Generated ${new Date().toLocaleString()}`, margin, margin + 22);
+
+  const labelW = 96;
+  const colW = (pageW - margin * 2 - labelW) / n;
+  const colX = i => margin + labelW + i * colW;
+  const lineH = 13;
+  let y = margin + 54;
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  names.forEach((name, i) => {
+    // A swatch in the run's chart colour stands in for a column letter.
+    doc.setFillColor(runColor(i));
+    doc.roundedRect(colX(i), y - 9, 10, 10, 2, 2, "F");
+    doc.setTextColor(PDF_INK);
+    doc.text(doc.splitTextToSize(name, colW - 22)[0], colX(i) + 15, y);
+  });
+  y += 8;
+  doc.setDrawColor("#bbbbbb");
+  doc.line(margin, y, pageW - margin, y);
+  y += 4;
+
+  const section = (title, rows) => {
+    if (!rows.length) return;
+    y += 14;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8);
+    doc.setTextColor(PDF_MUTED);
+    doc.text(title.toUpperCase(), margin, y);
+    rows.forEach(([field, ...values]) => {
+      y += lineH;
+      const same = new Set(values.map(String)).size === 1;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.setTextColor(PDF_MUTED);
+      doc.text(field, margin, y);
+      // Values the runs share are muted, differences in full ink — as on screen.
+      doc.setFont("helvetica", same ? "normal" : "bold");
+      doc.setTextColor(same ? PDF_MUTED : PDF_INK);
+      // jsPDF's built-in fonts are WinAnsi only; "→" has no glyph there.
+      values.forEach((v, i) => doc.text(
+        doc.splitTextToSize(String(v).replace(/→/g, "->"), colW - 6)[0], colX(i), y));
+    });
+    y += 4;
+  };
+  section("Test", test);
+  section("Results", results);
+
+  // --- charts, two per row, as many rows as fit a page ---
+  const cellW = (pageW - margin * 2 - gap) / 2;
+  const titleH = 16;
+  // The f_rms caption carries every run's name, so it can need several lines;
+  // lay each one out once to find the tallest and size every cell to fit it.
+  const FOOT_LINE = 11;
+  const footLayout = (wrapper) => {
+    const parts = [...(wrapper?.querySelectorAll(".cmb-rms") || [])];
+    if (!parts.length) return [];
+    doc.setFontSize(8.5);
+    doc.setFont("helvetica", "normal");
+    const lead = doc.getTextWidth("f_rms") + 10;
+    doc.setFont("helvetica", "bold");
+    let fx = lead, line = 0;
+    return parts.map(p => {
+      const w = doc.getTextWidth(p.textContent);
+      if (fx > lead && fx + w > cellW) { fx = lead; line++; }
+      const at = { text: p.textContent, color: p.style.color || PDF_INK, dx: fx, line };
+      fx += w + 12;
+      return at;
+    });
+  };
+  const footLines = Math.max(1, ...keys.map(k => {
+    const lay = footLayout(charts[k].canvas.closest(".chart-wrapper"));
+    return lay.length ? lay[lay.length - 1].line + 1 : 1;
+  }));
+  const footH = 4 + footLines * FOOT_LINE;
+  const first = charts[keys[0]].canvas;
+  const aspect = first.height && first.width ? first.height / first.width : 0.6;
+  const imgH = Math.min(cellW * aspect, (pageH - margin * 2 - gap) / 2 - titleH - footH);
+  const cellH = titleH + imgH + footH;
+  const perRow = 2;
+  const rowsPerPage = Math.max(1, Math.floor((pageH - margin * 2 + gap) / (cellH + gap)));
+  const perPage = perRow * rowsPerPage;
+
+  keys.forEach((key, idx) => {
+    if (idx % perPage === 0) doc.addPage();
+    const slot = idx % perPage;
+    const x = margin + (slot % perRow) * (cellW + gap);
+    const top = margin + Math.floor(slot / perRow) * (cellH + gap);
+    const chart = charts[key];
+    const wrapper = chart.canvas.closest(".chart-wrapper");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(10);
+    doc.setTextColor(PDF_INK);
+    // Titles now carry the report title too; keep each inside its own cell.
+    doc.text(doc.splitTextToSize(wrapper?.querySelector("h3")?.textContent.trim() || key, cellW)[0],
+             x, top + 11);
+    pdfDrawChart(doc, chart, x, top + titleH, cellW, imgH, { finalTooltip: false });
+
+    // The f_rms caption is DOM beside the canvas, so it is drawn here in run colours.
+    const lay = footLayout(wrapper);
+    if (lay.length) {
+      const fy = top + titleH + imgH + 10;
+      doc.setFontSize(8.5);
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(PDF_MUTED);
+      doc.text("f_rms", x, fy);
+      doc.setFont("helvetica", "bold");
+      lay.forEach(e => {
+        doc.setTextColor(e.color);
+        doc.text(e.text, x + e.dx, fy + e.line * FOOT_LINE);
+      });
+    }
+  });
+
+  const note = paneOf(tabId)?.querySelector(".cmb-note")?.textContent || "";
+  const footer = names.join("   |   ");
+  const pages = doc.internal.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(PDF_MUTED);
+    if (i === 1 && note) {
+      doc.text(doc.splitTextToSize(note, pageW - margin * 2), margin, pageH - 40);
+    }
+    doc.text(doc.splitTextToSize(footer, pageW - margin * 2 - 40)[0], margin, pageH - 12);
+    doc.text(`${i} / ${pages}`, pageW - margin - 24, pageH - 12);
+  }
+
+  doc.save(pdfFileName(sources, data));
+}
+
 function exportTabPdf(tabId) {
+  // A comparison showing its combined view saves that view.
+  if (compareStateByTabId[tabId]?.view === "combined") return exportCombinedPdf(tabId);
   const ctx = exportContextFor(tabId);
   if (!ctx) return;
   if (ctx.sources.length > PDF_MAX_COLUMNS) {
     return alert(
       `A PDF lays the logs out side by side, so it is limited to ${PDF_MAX_COLUMNS}. ` +
-      `This comparison has ${ctx.sources.length} — use Save Spreadsheet instead.`);
+      `This comparison has ${ctx.sources.length} — switch to Combined, or save a Spreadsheet.`);
   }
   const jsPDFCtor = window.jspdf && window.jspdf.jsPDF;
   if (!jsPDFCtor) {
@@ -4491,7 +5830,7 @@ function exportTabPdf(tabId) {
 
   // --- one row per metric, one column per log ---
   const titleByKey = {};
-  paneOf(tabId)?.querySelectorAll(".chart-wrapper").forEach(w => {
+  paneOf(tabId)?.querySelectorAll(".chart-wrapper:not(.cmb-chart)").forEach(w => {
     const h3 = w.querySelector("h3");
     const canvas = w.querySelector("canvas");
     if (!h3 || !canvas) return;
@@ -4797,9 +6136,9 @@ async function exportTabSpreadsheet(tabId) {
     return alert("No battery, temperature, CPU frequency or frame-drop data in these logs to tabulate.");
   }
 
-  const labels = comparisonSeriesLabels(data);
+  const labels = compareRunNames(sources, data);
   const stem = reportFilenameStem(ctx.app, data);
-  const opts = await promptExportOptions(stem, "xlsx");
+  const opts = await promptExportOptions(stem, "xlsx", reportTitleFor(tabId));
   if (!opts) return;
   const { filename, title: reportTitle } = opts;
   const infoRows = runFieldRows(sources, data);

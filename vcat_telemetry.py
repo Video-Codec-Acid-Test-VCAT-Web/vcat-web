@@ -54,6 +54,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime
@@ -2457,9 +2458,17 @@ def api_upload_session(session_id):
     name = os.path.basename(f.filename)
     path = os.path.join(_uploads_dir(), name)
     f.save(path)
+    return _open_staged_file(path, name)
 
+
+def _open_staged_file(path: str, name: str):
+    """Response for a file staged in the uploads dir: a CSV comes back as its name
+    and detected app; an exported workbook is unpacked into its source logs."""
     # An exported workbook carries its source logs verbatim, so opening one means
     # unpacking those sheets back into CSVs and opening them as normal sessions.
+    if name.lower().endswith(PROJECT_EXT):
+        return _open_project_file(path, name)
+
     if name.lower().endswith((".xlsx", ".xlsm")):
         try:
             found = _logs_from_workbook(path)
@@ -2487,6 +2496,273 @@ def api_upload_session(session_id):
         return jsonify({"status": "ok", "kind": "workbook", "logs": logs})
 
     return jsonify({"status": "ok", "name": name, "app": _detect_app_from_file(path, name)})
+
+
+# ---- Local file browser ------------------------------------------------------
+# The browser's own file dialog can't show what a log contains, so Open Local File
+# browses the host's folders through the server instead. That exposes the file
+# system's layout, so it answers only requests from this machine; a remote browser
+# gets 403 and falls back to the native dialog (upload_session).
+_LOCAL_OPEN_EXTS = (".csv", ".xlsx", ".xlsm", ".vcatproj")
+_last_local_dir: Optional[str] = None
+
+
+def _is_local_request() -> bool:
+    return request.remote_addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _not_local_response():
+    return jsonify({"status": "error", "code": "not_local",
+                    "message": "Local browsing is only available on the host machine"}), 403
+
+
+def _read_local_test_summary(folder: str) -> Optional[list]:
+    """Entries of folder/test_summary.json, or None if it's missing or unreadable."""
+    path = os.path.join(folder, "test_summary.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        logger.warning(f"local test_summary.json unreadable at {path}: {e}")
+        return None
+    entries = data.get("entries") if isinstance(data, dict) else data
+    return entries if isinstance(entries, list) else None
+
+
+@app.route("/api/local/browse", methods=["GET"])
+@require_valid_session
+def api_local_browse(session_id):
+    """List one host folder: subfolders, openable logs, and its test_summary.json
+    entries (null when the folder has none). With no path, reopens the folder
+    browsed last, else ~/Downloads."""
+    global _last_local_dir
+    if not _is_local_request():
+        return _not_local_response()
+    raw = request.args.get("path") or _last_local_dir or _sessions_dir()
+    folder = os.path.realpath(os.path.expanduser(raw))
+    if not os.path.isdir(folder):
+        return jsonify({"status": "error", "message": f"Not a folder: {raw}"}), 400
+
+    dirs, files = [], []
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                if e.name.startswith("."):
+                    continue
+                try:
+                    is_dir = e.is_dir()
+                    if not is_dir and not (
+                            e.is_file() and e.name.lower().endswith(_LOCAL_OPEN_EXTS)):
+                        continue
+                    st = e.stat()
+                except OSError:
+                    continue
+                item = {
+                    "filename": e.name,
+                    "path": e.path,
+                    "mtime_ms": int(st.st_mtime * 1000),
+                    "date": datetime.fromtimestamp(st.st_mtime)
+                                    .strftime("%m/%d/%Y, %I:%M:%S %p"),
+                }
+                if is_dir:
+                    dirs.append(item)
+                else:
+                    item["size"] = st.st_size
+                    files.append(item)
+    except PermissionError:
+        return jsonify({"status": "error", "message":
+                        f"No permission to read {folder} (macOS may need to grant "
+                        f"the terminal access to it)"}), 403
+    except OSError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+    dirs.sort(key=lambda d: d["mtime_ms"], reverse=True)
+    files.sort(key=lambda f: f["mtime_ms"], reverse=True)
+    parent = os.path.dirname(folder)
+    _last_local_dir = folder
+    return jsonify({
+        "status": "ok",
+        "path": folder,
+        "parent": parent if parent != folder else None,
+        "home": os.path.expanduser("~"),
+        "downloads": _sessions_dir(),
+        "dirs": dirs,
+        "files": files,
+        "summary": _read_local_test_summary(folder),
+    })
+
+
+@app.route("/api/local/open", methods=["POST"])
+@require_valid_session
+def api_local_open(session_id):
+    """Stage a host file picked in the local browser and open it the same way an
+    uploaded one is. The original is copied, never moved or modified."""
+    if not _is_local_request():
+        return _not_local_response()
+    src = os.path.realpath(os.path.expanduser(request.args.get("path") or ""))
+    if not os.path.isfile(src):
+        return jsonify({"status": "error", "message": "File not found"}), 404
+    name = os.path.basename(src)
+    if not name.lower().endswith(_LOCAL_OPEN_EXTS):
+        return jsonify({"status": "error",
+                        "message": "Only .csv, .xlsx and .vcatproj files can be opened"}), 400
+    staged = os.path.join(_uploads_dir(), name)
+    try:
+        if os.path.realpath(staged) != src:
+            shutil.copy2(src, staged)
+    except OSError as e:
+        return jsonify({"status": "error", "message": f"Could not read {name}: {e}"}), 400
+    return _open_staged_file(staged, name)
+
+
+# ---- Projects ------------------------------------------------------------------
+# A project is one file that reopens a report exactly as it was saved: every log
+# plus the report settings (title, run labels, view). It is a ZIP archive —
+#
+#   project.json        the manifest (format, version, settings, run list)
+#   logs/01_<name>.csv  each log byte-for-byte, in report order
+#
+# so the logs stay verbatim (the original files can be pulled back out with any
+# unzip tool) and compress well; a long run's CSV shrinks several-fold.
+#
+# `version` is bumped whenever the manifest changes in a way an older reader
+# would misread. A reader opens any version up to its own and refuses newer ones
+# rather than guessing; fields it doesn't know are ignored, so purely additive
+# changes don't need a bump.
+PROJECT_FORMAT = "vcat-web-project"
+PROJECT_VERSION = 1
+PROJECT_EXT = ".vcatproj"
+_PROJECT_MANIFEST = "project.json"
+
+
+def _safe_name(name: str, fallback: str) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(name or ""))).strip("._")
+    return base or fallback
+
+
+@app.route("/api/vcat_monitor/save_project", methods=["POST"])
+@require_valid_session
+def api_save_project(session_id):
+    """Bundle a report's logs and settings into one .vcatproj file. The logs are
+    resolved and read server-side (saved files as-is, device files pulled), so the
+    browser only names them."""
+    body = request.get_json(silent=True) or {}
+    runs = body.get("runs") or []
+    if not runs:
+        return jsonify({"status": "error", "message": "No logs to save"}), 400
+
+    try:
+        with tempfile.NamedTemporaryFile(suffix=PROJECT_EXT, delete=False) as tf:
+            out_path = tf.name
+        manifest_runs = []
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as zf:
+            for i, run in enumerate(runs):
+                local = _resolve_raw_source(session_id, run)
+                source_name = os.path.basename(str(run.get("label") or run.get("path") or ""))
+                if not local:
+                    return jsonify({"status": "error",
+                                    "message": f"Could not read {source_name or 'a log'}"}), 400
+                stem = _safe_name(os.path.splitext(source_name)[0], f"log{i + 1}")
+                member = f"logs/{i + 1:02d}_{stem}.csv"
+                zf.write(local, member)
+                manifest_runs.append({
+                    "file": member,
+                    "source_name": source_name,
+                    "label": str(run.get("name") or "").strip(),
+                    "app": str(run.get("app") or ""),
+                })
+            view = body.get("view") or {}
+            manifest = {
+                "format": PROJECT_FORMAT,
+                "version": PROJECT_VERSION,
+                "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "app": str(body.get("app") or ""),
+                "title": str(body.get("title") or "").strip(),
+                "view": {
+                    "mode": "combined" if view.get("mode") == "combined" else "side",
+                    "smoothing_s": int(view.get("smoothing_s") or 0),
+                },
+                "runs": manifest_runs,
+            }
+            zf.writestr(_PROJECT_MANIFEST, json.dumps(manifest, indent=2))
+
+        name_root = _safe_name(body.get("name"), "project")
+        return send_file(out_path, mimetype="application/zip", as_attachment=True,
+                         download_name=f"{name_root}{PROJECT_EXT}")
+    except Exception as e:
+        logger.error(f"save_project failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+def _open_project_file(path: str, name: str):
+    """Unpack a .vcatproj into the uploads dir and describe it, so the browser can
+    open its logs as a report with the saved settings applied. Members are read
+    by the names the manifest lists and written under names made here, so nothing
+    in the archive chooses where a file lands."""
+    def fail(msg):
+        return jsonify({"status": "error", "message": msg}), 400
+
+    try:
+        with zipfile.ZipFile(path) as zf:
+            try:
+                manifest = json.loads(zf.read(_PROJECT_MANIFEST).decode("utf-8"))
+            except KeyError:
+                return fail(f"{name} is not a vcat-web project (no {_PROJECT_MANIFEST}).")
+            if manifest.get("format") != PROJECT_FORMAT:
+                return fail(f"{name} is not a vcat-web project.")
+            version = manifest.get("version")
+            if not isinstance(version, int) or version < 1:
+                return fail(f"{name} has no valid project version.")
+            if version > PROJECT_VERSION:
+                return fail(f"{name} was saved by a newer vcat-web (project version "
+                            f"{version}; this one reads up to {PROJECT_VERSION}). "
+                            "Update vcat-web to open it.")
+
+            # Prefix with the project's name so two projects holding same-named
+            # logs don't overwrite each other's staged copies.
+            prefix = _safe_name(os.path.splitext(name)[0], "project")[:40]
+            logs = []
+            for i, run in enumerate(manifest.get("runs") or []):
+                member = str(run.get("file") or "")
+                try:
+                    data = zf.read(member)
+                except KeyError:
+                    return fail(f"{name} is missing {member or 'a log'}.")
+                source_name = str(run.get("source_name") or os.path.basename(member))
+                out_name = f"{prefix}__{i + 1:02d}_{_safe_name(source_name, f'log{i + 1}.csv')}"
+                if not out_name.lower().endswith(".csv"):
+                    out_name += ".csv"
+                out_path = os.path.join(_uploads_dir(), out_name)
+                with open(out_path, "wb") as fh:
+                    fh.write(data)
+                logs.append({
+                    "name": out_name,
+                    "source_name": source_name,
+                    "label": str(run.get("label") or ""),
+                    "app": _detect_app_from_file(out_path, out_name),
+                })
+    except zipfile.BadZipFile:
+        return fail(f"{name} is not a vcat-web project (not a valid archive).")
+    except Exception as e:
+        logger.error(f"project open failed: {e}")
+        return fail(f"Could not read {name}: {e}")
+
+    if not logs:
+        return fail(f"{name} has no logs in it.")
+    view = manifest.get("view") or {}
+    return jsonify({
+        "status": "ok",
+        "kind": "project",
+        "project": {
+            "version": manifest["version"],
+            "title": str(manifest.get("title") or ""),
+            "view": {"mode": view.get("mode"), "smoothing_s": view.get("smoothing_s")},
+        },
+        "logs": logs,
+    })
 
 
 def _resolve_raw_source(session_id, src) -> Optional[str]:

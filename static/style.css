@@ -806,15 +806,7 @@ html, body {
 }
 
 /* ---- Comparison layout: one grid row per metric, side A left, side B right ---- */
-.compare-toolbar .compare-title {
-  color: #fff;
-  font-weight: bold;
-  font-family: monospace;
-  font-size: 14px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+
 
 .compare-grid {
   display: grid;
@@ -1022,4 +1014,239 @@ html, body {
 
 .chart-wrapper.thumb .chart-zoom {
   display: none;
+}
+
+.file-table tbody tr.selected,
+.file-table tbody tr.selected:hover {
+  background: #2d4a6b;
+}
+
+/* Comparison view toggle: Side by side | Combined */
+.cmp-view {
+  display: inline-flex;
+  margin-right: 12px;
+  vertical-align: middle;
+}
+
+.cmp-view button {
+  padding: 5px 10px;
+  background: #333;
+  color: #ddd;
+  border: 1px solid #888;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.cmp-view button:first-child { border-radius: 6px 0 0 6px; }
+.cmp-view button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+
+.cmp-view button.active {
+  background: #0a7;
+  border-color: #0a7;
+  color: #fff;
+}
+
+.combined-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(560px, 1fr));
+  gap: 10px;
+  padding: 10px;
+  box-sizing: border-box;
+}
+
+.combined-grid .chart-wrapper {
+  height: 420px;
+}
+
+.cmb-footnote .cmb-rms {
+  margin-left: 14px;
+  font-weight: bold;
+}
+
+.cmb-note {
+  grid-column: 1 / -1;
+  color: #888;
+  font-size: 12px;
+  padding: 2px 4px 10px;
+}
+
+/* Run summary above the combined charts */
+.cmb-summary {
+  grid-column: 1 / -1;
+  background: #222;
+  border-radius: 10px;
+  padding: 10px 14px;
+  overflow-x: auto;
+}
+
+.cmb-summary table {
+  border-collapse: collapse;
+  font-size: 13px;
+  width: 100%;
+}
+
+.cmb-summary th,
+.cmb-summary td {
+  text-align: left;
+  padding: 3px 14px 3px 0;
+  white-space: nowrap;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #fff;
+}
+
+.cmb-summary tr:first-child th {
+  font-size: 14px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #444;
+}
+
+.cmb-summary tr > th:first-child {
+  color: #0a7;
+  font-weight: normal;
+  width: 1%;
+}
+
+.cmb-summary tr.cmb-same td {
+  color: #888;
+}
+
+.cmb-summary-section td {
+  color: #aaa;
+  font-weight: bold;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  padding-top: 10px;
+}
+
+.cmb-edit {
+  background: transparent;
+  border: 1px solid #555;
+  border-radius: 4px;
+  color: #aaa;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cmb-edit:hover {
+  color: #fff;
+  border-color: #0a7;
+}
+
+.run-labels-box {
+  top: 20%;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 420px;
+}
+
+.run-labels-title {
+  font-weight: bold;
+  margin-bottom: 10px;
+}
+
+.run-labels-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.run-labels-swatch {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+}
+
+.run-labels-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+}
+
+.run-labels-buttons {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+
+.run-labels-buttons span {
+  display: flex;
+  gap: 6px;
+}
+
+.cmb-report-title {
+  text-align: center;
+  color: #fff;
+  font-size: 20px;
+  font-weight: bold;
+  margin: 2px 0 10px;
+}
+
+.run-labels-section {
+  font-size: 12px;
+  font-weight: bold;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin: 8px 0 4px;
+}
+
+.run-labels-report-title {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 6px;
+  margin-bottom: 4px;
+}
+
+/* Save As ▾ — the export menu */
+.save-as {
+  position: relative;
+  display: inline-block;
+}
+
+.save-as-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 50;
+  min-width: 160px;
+  background: #2a2a2a;
+  border: 1px solid #666;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  padding: 4px 0;
+}
+
+.save-as.open .save-as-menu {
+  display: block;
+}
+
+.save-as-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: #ddd;
+  font-size: 13px;
+  padding: 6px 14px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.save-as-menu button:hover:not(:disabled) {
+  background: #0a7;
+  color: #fff;
+}
+
+.save-as-menu button:disabled {
+  color: #777;
+  cursor: not-allowed;
 }

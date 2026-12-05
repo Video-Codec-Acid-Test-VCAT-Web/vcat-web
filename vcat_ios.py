@@ -123,7 +123,12 @@ def list_devices(refresh: bool = False) -> list[dict]:
         conn = d.get("connectionProperties") or {}
         if hw.get("reality") != "physical":
             continue
-        if conn.get("tunnelState") != "connected":
+        # CoreDevice opens the tunnel on demand, so an idle cabled device reports
+        # "disconnected" until something talks to it; the first devicectl call
+        # brings it up in ~2s. Only network-only idle devices are left out.
+        tunnel = conn.get("tunnelState")
+        if tunnel != "connected" and not (
+                tunnel == "disconnected" and conn.get("transportType") == "wired"):
             continue
         udid = hw.get("udid")
         if not udid:

@@ -38,10 +38,18 @@ dialog with a title that heads every graph, and a provenance line in the HTML re
 `test_summary.json`; and (AG) **f_rms distribution** — weighted p5/p50/p95 and the minimum
 beside f_rms; and (AH) **iOS device logs** — vcat-d-ios logs read over `devicectl`, with a
 device picker for cross-device comparison; and (AI) **comparison report fixes** — no
-default title, one name per codec, runs told apart by device.
+default title, one name per codec, runs told apart by device; and (AJ) **local folder
+browser & multi-file open** — Open Local File browses host folders and opens several logs
+at once as a comparison; and (AK) **Combined comparison view** — one chart per metric with
+every run on it, smoothed, f_rms shown as a running RMS, and a run summary table; and
+(AL) **Edit report** — a report title and editable run labels used by every chart and
+export; and (AM) **combined PDF**; and (AN) **Save As menu**; and (AO) **projects** — a
+versioned `.vcatproj` file holding every log plus the report settings; and (AP) **tab
+handling** — opens never replace a tab, closing one shows its neighbour; and (AQ) **idle
+cabled iOS devices** are listed.
 (A/B → `4fa2a5b`; C → `237b96a`; D → `61898ff`; E → `038ea4a`; F → `233d5d3`;
 G → `72f3786` (+ `1acbfdb`); H → `5ff0c88`/`36cfcd3`; I → `072d296`; J → `d4a15aa`;
-K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG → `f3b126d`; AH → `468d8c8`; AI → `4c020a7`.)
+K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG → `f3b126d`; AH → `468d8c8`; AI → `4c020a7`; AJ–AQ → the commit adding this line.)
 
 ---
 
@@ -1036,6 +1044,167 @@ two runs labelled by codec spelling.
 Root cause on the app side: vcat-d-ios writes its display name in `video.codec_name` where
 Android writes the MIME. To be fixed in vcat-d-ios.
 
+## AJ. Local folder browser and multi-file open
+
+### Folder browser (`vcat_telemetry.py`, `static/main.js`, `static/index.html`)
+- The browser's file dialog can't show what a log contains, so **Open Local File** now
+  lists host folders through the server: `GET /api/local/browse` (subfolders, openable
+  files, and the folder's `test_summary.json` entries if it has one) and
+  `POST /api/local/open` (copy the picked file into the uploads staging dir and open it as
+  an upload would be). The original is never moved or modified.
+- A folder holding `test_summary.json` (a copied `test_results` folder) shows each log as the
+  run it recorded — the same line the device Test Results view uses — sorted by run start
+  time; other folders show name / date / size. Headers sort; the sort is remembered.
+- Both endpoints answer **only requests from the host** (`_is_local_request`): listing
+  folders exposes the file system's layout. A remote browser gets 403 `not_local` and falls
+  back to the native file dialog (`upload_session`). "Use system file dialog…" does the same
+  on demand. The last folder browsed is reopened; the first default is `~/Downloads`.
+- The Compare To › Browse local file… picker uses the same browser (single file, `.csv`).
+
+### Picking several files
+- The browser selects like a desktop file list: click selects, ⌘/Ctrl-click toggles,
+  Shift-click extends; the button reads **Open** or **Compare N**; double-click opens one
+  file. Selection is per folder. The native dialog's input is `multiple`.
+- `openStagedFiles()` takes every staged result: one CSV opens as a session tab, one
+  workbook keeps its own handling (§ AB), and anything adding up to more than one log opens
+  as a comparison, in listing order. Workbook logs join the set. Mixed vcat-d / vcat-ai
+  sets open the first log alone with a warning (`openLogsAsComparison`, shared with § AB).
+  Files that fail are listed in one alert and the rest still open.
+
+## AK. Combined comparison view
+
+A comparison has two views, toggled in its toolbar: **Side by side** (each log's own charts,
+one column per log — as before) and **Combined** (one chart per metric, one line per log,
+like the spreadsheet). The choice and the smoothing are remembered (`localStorage`).
+
+### Charts (`buildCombinedCharts`, `combinedMetricDefs`)
+- **As recorded:** battery level; system thermal status (its own stepped 0–5 chart rather
+  than normalised under temperature).
+- **Running totals:** frame drops and dropped-to-keyframe. Per-sample counts from several
+  runs overlap into noise; a cumulative line shows which run dropped more, and when.
+- **Smoothed** (time-weighted centred moving average, window Off / 1 / 5 / 15 / 30 min,
+  default 5): battery temperature, CPU usage, memory, and vcat-ai GPU / inference / frame
+  processing times. Smoothed series are resampled to ≤ 2000 points.
+- **CPU frequency is a running f_rms.** Each sample's cluster value is the RMS across the
+  cluster's cores, and the smoothing averages squares (RMS), not values. Over a window
+  spanning the whole run this equals the cluster f_rms exactly (checked: 1498.069 both
+  ways), so the curve and the caption are the same measure at two time scales. Each run's
+  whole-run f_rms is drawn as a dashed line in its colour, and the caption under the chart
+  gives f_rms and the minimum per run, in run colours.
+- Runs get fixed colours (`RUN_COLORS`); the x axis is the longest run's timeline. The time
+  zoom (§ AD) applies.
+- **Tooltip:** a custom interaction mode, `vcatPerRun`, reports each run's sample nearest the
+  cursor's time. Chart.js's `index` mode assumes one shared x array (separate logs never
+  share one); its `x` mode returns every point under a pixel column.
+- Clicking a run in the legend hides its curve and its f_rms line together.
+- Combined charts are kept under `chartsByTabId["<tab>-combined"]` and are excluded from
+  the side-by-side exports' chart scan (`.cmb-chart`).
+
+### Run summary (`combinedSummaryRows`, `buildCombinedSummary`)
+A table above the charts, one column per run in its colour:
+- **Test:** Device, SoC, OS, vcat version, Resolution, Frame rate, Bitrate, Decoder,
+  Decoder threads, Screen brightness — in that order, always shown. File names (video, log,
+  playlist) are deliberately left out: they made the table wider than a page.
+- **Results:** battery start → end, drain (%/h), frame drops, dropped to keyframe, peak
+  battery temperature, peak thermal status, f_rms per cluster. Rows no run has data for are
+  dropped.
+- Values the runs share are dimmed; values that differ are bright, so the variable under
+  test stands out.
+
+## AL. Edit report: title and run labels
+
+- One **✎ Edit report** button (the summary's top-left cell) opens a dialog: the report
+  **title**, then a name box per run beside its colour swatch. Save rebuilds the combined
+  view outright, so no chart keeps an old name. Reset to defaults clears the title and
+  restores the decoder names; clearing a box restores that run's default.
+- **Labels** (`compareRunNames`) override `comparisonSeriesLabels` per log, keyed by where
+  the log came from (`kind|device|path`), so they survive adding a column, reopening, and a
+  reload. They drive the combined legends, summary header, f_rms captions, combined PDF, and
+  the spreadsheet and HTML exports' series names.
+- **Title** is kept per set of logs (any order). There is no default; with one set it heads
+  the summary (centred) and prefixes every combined chart ("dav1d vs. dav2d vs. vvdec:
+  Battery Level (%)"), heads the combined PDF, pre-fills the export dialog's title for the
+  spreadsheet / HTML / project, and names the tab.
+- The A/B/C column letters are gone from the combined view and its PDF (side-by-side column
+  heads keep them).
+
+## AM. Combined PDF
+
+- **Save As › PDF Report** on a comparison showing Combined saves that view
+  (`exportCombinedPdf`): page 1 is the run summary (colour swatch per run, differences in
+  bold), then the combined charts two to a row, each with its f_rms caption drawn under it
+  in run colours (wrapped when the run names make it long).
+- Every log is on one chart, so **the two-log PDF limit does not apply** in Combined; the
+  side-by-side PDF keeps it and its tooltip now points to Combined.
+- No end-of-run tooltip on combined charts: runs end at different times, so one tooltip
+  would label every run's last value with the first run's end time.
+- "→" is written as "->" (jsPDF's built-in fonts are WinAnsi only).
+
+## AN. Save As menu
+
+- The three Save buttons (and their single-log-tab counterparts in the shared toolbar
+  template) are one **⤓ Save As ▾** menu: HTML Report, PDF Report, Spreadsheet, Project.
+  Items keep `data-export`, so `updateExportButtons` enables them as before; the button is
+  enabled when any item is. The menu closes on pick, outside click, or Escape.
+- The log file names no longer head the comparison toolbar.
+
+## AO. Projects (`.vcatproj`)
+
+**Save As › Project** writes one file that reopens the report as it was saved; Open Local
+File (folder browser or native dialog) opens it.
+
+### Format
+A ZIP archive (as .docx / .xlsx are), so the logs stay verbatim and compress well — three
+logs, 14.7 MB, saved to 1.27 MB:
+
+```
+project.json             manifest
+logs/01_<original>.csv   each log byte-for-byte, in report order
+```
+
+`project.json`: `format: "vcat-web-project"`, integer `version` (1), `saved_at`, `app`,
+`title`, `view` (`mode`, `smoothing_s`), and `runs[]` (`file`, `source_name`, `label`,
+`app`).
+
+**Versioning:** a reader opens any version up to `PROJECT_VERSION` and refuses newer ones
+with a message naming both versions; unknown fields are ignored, so additive changes need
+no bump. Bump only for a change an older reader would misread.
+
+### Backend (`vcat_telemetry.py`)
+- `POST /api/vcat_monitor/save_project` resolves each run with `_resolve_raw_source` (saved
+  file as-is, device file pulled), writes the archive, returns it as a download.
+- `_open_staged_file` routes `.vcatproj` to `_open_project_file`: validate format and
+  version, read only the members the manifest lists, and write them to the uploads dir under
+  names it generates (`<project>__NN_<name>.csv`) — nothing in the archive chooses where a
+  file lands, and two projects with same-named logs don't collide. Missing manifest, bad
+  archive, newer version, or a missing log each fail with their own message.
+
+### Frontend (`static/main.js`)
+- `saveProject()` sends the sources, labels, title (from the export dialog, pre-filled with
+  the report title) and view settings. `openProject()` applies labels, title and view, then
+  opens a comparison (one log opens as a session tab). A project picked together with other
+  files contributes its logs and labels only.
+
+## AP. Tab handling
+
+- **Opening never replaces a tab.** A comparison tab's id comes from its logs' names, so
+  opening a project (whose logs keep their names) or the same files again used to rebuild
+  the open tab. File and project opens now pass `newTab` to `openCompareTab`, which picks a
+  free id. Adding a log via Compare To still rebuilds its tab in place.
+- **Closing a tab shows its neighbour.** Every ✖ went to the Device tab, and a tab reached
+  from there wasn't laid out until its button was clicked. `closeTabFromButton` closes the
+  tab and, if it was in view, clicks the neighbour's button (right, else left) — the same
+  path as a user click, which lays out and redraws its charts. Closing a background tab
+  leaves the current one in view. Applies to comparison, session and vcat-ai tabs.
+- A comparison with a report title is named by it in its tab.
+
+## AQ. Idle cabled iOS devices (`vcat_ios.py`)
+
+`list_devices` dropped any device whose CoreDevice tunnel wasn't `connected`, but the tunnel
+opens on demand: an idle cabled device reports `disconnected` until something talks to it.
+Wired devices in that state are now listed (the first `devicectl` call brings the tunnel up
+in about 2 s); idle network-only devices are still left out.
+
 ## ⚠️ Notes before pushing
 
 - **Debug timing values** are currently in place and should likely be reverted:
@@ -1055,8 +1224,8 @@ Android writes the MIME. To be fixed in vcat-d-ios.
   unused for listings (superseded by the scan) — left in place, safe to remove.
 - **`transform.inference_cpu_time`** older logs stored tiny values (non-ns); newer logs use
   ns. Missing/unparseable values render as 0.
-- **PDF is capped at two logs** (`PDF_MAX_COLUMNS`); the spreadsheet and the HTML
-  export have no limit (see § Z). The PDF also still orders its rows by chart-creation
+- **The side-by-side PDF is capped at two logs** (`PDF_MAX_COLUMNS`); the combined PDF
+  (§ AM), the spreadsheet and the HTML export have no limit (see § Z). The PDF also still orders its rows by chart-creation
   order and names files by decoder, so it is the one export that does not follow § AC.
 - **`chartOptions()` is declared twice** in `static/main.js` and the **second** declaration
   is the effective one. Edits to the first have no effect — it should be deleted.
@@ -1071,6 +1240,13 @@ Android writes the MIME. To be fixed in vcat-d-ios.
   with `overflow: hidden`); § P improved but did not eliminate the overhang.
 - **PDF charts keep the app's dark theme** (the card colour is painted behind each
   transparent canvas). A light-theme export would need the charts re-rendered.
+- **Spreadsheet CPU frequency is the per-sample *mean* across a cluster's cores**, while the
+  combined view (§ AK) uses the RMS across cores, consistent with f_rms. The two differ
+  slightly; switching the spreadsheet to RMS would make them agree.
+- **Save HTML still exports the side-by-side layout**, whichever comparison view is showing.
+- **Run labels and report titles live in the browser's `localStorage`**, keyed by the staged
+  file name; a project carries its own and reapplies them on open. Staged copies (including
+  unpacked projects) accumulate in the temp `vcat_opened` dir.
 - **iOS log access (§ AH) has three limits:** development-signed builds only (`devicectl`
   cannot read the files of Ad Hoc/TestFlight builds; `UIFileSharingEnabled` +
   `pymobiledevice3` would remove that limit); cable-connected devices only (a sleeping
