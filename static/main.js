@@ -1225,7 +1225,9 @@ function handleConnectClick(source, saved = false) {
 // Draw a whole file-backed telemetry pane (test details + every chart) for one
 // app. Shared by the single-file views and by each side of a comparison, so a
 // compared pane is built from exactly the same code as a standalone one.
-function renderFileTelemetry(tabId, app, data) {
+// `comparison`: this is one column of a multi-log comparison, which leaves out
+// the MLVC deep dive (its stages are MLVC's own, so columns wouldn't pair).
+function renderFileTelemetry(tabId, app, data, { comparison = false } = {}) {
   const telemetry = data.telemetry_data;
   if (app === "vcat_ai") {
     renderAiTestDetails(document.getElementById(`${tabId}-ai-test-details`), data.ai_test);
@@ -1246,6 +1248,8 @@ function renderFileTelemetry(tabId, app, data) {
     updateFrameDropChart(telemetry, tabId);
     injectTempChart(tabId);
     updateTempChart(telemetry, tabId);
+    updateDecoderProcChart(telemetry, tabId);
+    if (!comparison) updateMlvcDeepDiveChart(telemetry, tabId);
   }
 }
 
@@ -1977,6 +1981,8 @@ async function fetchAndUpdateTelemetry() {
         updateMemoryChart(lt, tabId);
         updateBatteryChart(lt, tabId);
         updateFrameDropChart(lt, tabId);
+        updateDecoderProcChart(lt, tabId);
+        updateMlvcDeepDiveChart(lt, tabId);
       }
     }
   } catch (err) {
@@ -2959,6 +2965,71 @@ function makeChartWrapper(dataId, title) {
   return wrapper;
 }
 
+// Decoder timings (header 4001+), two graphs:
+//  - Decoder Processing Time: decoder.proc_time_ns, which every decoder logs, so
+//    it is also drawn in comparisons and can compare across decoder types.
+//  - MLVC Processing Deep Dive: MLVC's entropy / inference / convert stages beside
+//    its processing time. Only for logs where MLVC ran, and not in comparisons.
+// The columns are decoder-specific — a playlist mixing formats logs MLVC's stages
+// only while an MLVC file plays — so blanks are gaps, never zeros.
+const MLVC_STAGE_SERIES = [
+  { key: "entropy_ns", label: "Entropy", color: 4 },
+  { key: "inference_ns", label: "Inference", color: 5 },
+  { key: "convert_ns", label: "Convert", color: 1 },
+];
+const DECODER_PROC_SERIES = { key: "proc_ns", label: "Decoder Proc Time", color: 3 };
+
+const nsToMs = v => (typeof v === "number" ? v / 1e6 : null);
+
+// A chart this tab only has for some logs: added to the grid (after the template
+// charts) when there is something to draw, removed again when a reload has none.
+function drawOptionalChart(tabId, key, title, yLabel, times, series) {
+  const canvasId = `${tabId}-${key}`;
+  if (!series.length) {
+    chartsByTabId[tabId]?.[key]?.destroy();
+    if (chartsByTabId[tabId]) delete chartsByTabId[tabId][key];
+    document.getElementById(canvasId)?.closest(".chart-wrapper")?.remove();
+    return;
+  }
+  if (!document.getElementById(canvasId)) {
+    const grid = document.getElementById(`${tabId}-tab`)?.querySelector(".dashboard-grid");
+    if (!grid) return;
+    const wrapper = makeChartWrapper(key, title);
+    wrapper.querySelector("canvas").id = canvasId;
+    wrapper.querySelector("canvas").removeAttribute("data-id");
+    grid.appendChild(wrapper);
+  }
+
+  const labels = times.map(p => p.elapsed_time);
+  const datasets = series.map(sr => ({
+    label: sr.label,
+    data: times.map(p => nsToMs(p[sr.key])),
+    borderColor: COLORS[sr.color], backgroundColor: COLORS[sr.color],
+    borderWidth: 2, tension: 0.1, pointRadius: 0, spanGaps: false,
+  }));
+
+  chartsByTabId[tabId] ||= {};
+  chartsByTabId[tabId][key] = updateChart(
+    chartsByTabId[tabId][key], canvasId, datasets, labels, yLabel,
+    labels.at(-1), computeStepSize(labels.at(-1) || 0));
+}
+
+function updateDecoderProcChart(telemetry, tabId) {
+  const times = telemetry.decoder_times || [];
+  const has = times.some(p => typeof p.proc_ns === "number");
+  drawOptionalChart(tabId, "decoderProcChart", "Decoder Processing Time (ms)",
+    "Processing Time (ms)", times, has ? [DECODER_PROC_SERIES] : []);
+}
+
+function updateMlvcDeepDiveChart(telemetry, tabId) {
+  const times = telemetry.decoder_times || [];
+  const stages = MLVC_STAGE_SERIES.filter(sr => times.some(p => typeof p[sr.key] === "number"));
+  // Processing time rides along for scale, but only an MLVC run gets this graph.
+  const series = stages.length ? [DECODER_PROC_SERIES, ...stages] : [];
+  drawOptionalChart(tabId, "mlvcDeepDiveChart", "MLVC Processing Deep Dive (ms)",
+    "Processing Time (ms)", times, series);
+}
+
 // Add a Temperature chart canvas to an already-rendered tab pane (vcat-d file view).
 function injectTempChart(tabId) {
   const pane = document.getElementById(`${tabId}-tab`);
@@ -3550,6 +3621,7 @@ function exportFromBtn(btn, kind) {
   if (kind === "pdf") exportTabPdf(tabId);
   else if (kind === "html") exportTabHtml(tabId);
   else if (kind === "project") saveProject(tabId);
+  else if (kind === "pptx") exportTabPptx(tabId);
   else exportTabSpreadsheet(tabId);
 }
 
@@ -3979,6 +4051,8 @@ function compareToolbar(tabId, sources) {
     ["html", "HTML Report", "A standalone interactive HTML file (no server or network needed to open it)",
      () => exportTabHtml(tabId)],
     ["pdf", "PDF Report", "The summary plus every chart, as a PDF", () => exportTabPdf(tabId)],
+    ["pptx", "PowerPoint", "A slide deck: device & test details, results, then one slide per graph",
+     () => exportTabPptx(tabId)],
     ["xlsx", "Spreadsheet", "Per-hour battery and temperature tables (.xlsx) for every log, ready to chart",
      () => exportTabSpreadsheet(tabId)],
     ["project", "Project", "Every log plus the title, labels and view, in one .vcatproj file " +
@@ -4334,6 +4408,9 @@ function combinedMetricDefs(data) {
       points: td => pointsOf(td.infTimeNs, p => p.value_ns / 1e6) },
     { key: "frameProc", title: "Frame Processing Time (ms)", yLabel: "Frame proc (ms)",
       smooth: "mean", points: td => pointsOf(td.frameProcTime, p => p.value_ns / 1e6) },
+    // Logged by every decoder (header 4001+), so it compares across decoder types.
+    { key: "decoderProc", title: "Decoder Processing Time (ms)", yLabel: "Processing Time (ms)",
+      smooth: "mean", points: td => pointsOf(td.decoder_times, p => nsToMs(p.proc_ns)) },
     { key: "appMemory", title: "App Memory (MB)", yLabel: "App Used (MB)", smooth: "mean",
       points: td => pointsOf(td.app_memory, p => p.used_kb / 1024) },
     { key: "sysMemory", title: "System Memory Used (MB)", yLabel: "System Used (MB)",
@@ -4954,7 +5031,7 @@ async function openCompareTab(sources, cached = [], { newTab = false } = {}) {
 
   compareStateByTabId[tabId].data = loaded;
   [...heads.children].forEach((head, i) => fillCompareDeviceHead(head, loaded[i]));
-  sides.forEach((sideId, i) => renderFileTelemetry(sideId, app, loaded[i]));
+  sides.forEach((sideId, i) => renderFileTelemetry(sideId, app, loaded[i], { comparison: true }));
   interleaveCompareGrid(grid, sides);
   staging.remove();
   sizeCompareAreas();
@@ -5756,6 +5833,217 @@ function exportCombinedPdf(tabId) {
   }
 
   doc.save(pdfFileName(sources, data));
+}
+
+// ---- PowerPoint export ----------------------------------------------------------
+// A deck for presenting a result: the device & test details as a table slide, the
+// results as a second table slide, then one slide per graph. Built in the browser
+// with PptxGenJS, loaded on first use (like jsPDF it comes from a pinned CDN
+// version), so it costs nothing until someone saves a deck.
+//
+// Graphs are the charts on screen — the Combined charts in Combined view, each
+// metric's per-log charts side by side otherwise — redrawn at 3× resolution so they
+// stay sharp full-screen. Tables are real PowerPoint tables, so they can be edited.
+const PPTX_URL = "https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js";
+const PPTX_SCALE = 3;
+const PPTX_W = 13.333;  // LAYOUT_WIDE, inches
+const PPTX_H = 7.5;
+
+const _scriptLoads = {};
+function loadScriptOnce(url) {
+  _scriptLoads[url] ||= new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = url;
+    el.onload = resolve;
+    el.onerror = () => { delete _scriptLoads[url]; reject(new Error(`could not load ${url}`)); };
+    document.head.appendChild(el);
+  });
+  return _scriptLoads[url];
+}
+
+// A chart as a PNG on the dark card colour, re-rendered at PPTX_SCALE × its
+// on-screen pixel density, then put back exactly as it was.
+function pptxChartImage(chart) {
+  const prev = chart.options.devicePixelRatio;
+  chart.options.devicePixelRatio = PPTX_SCALE;
+  chart.resize();
+  try {
+    const src = chart.canvas;
+    const off = document.createElement("canvas");
+    off.width = src.width;
+    off.height = src.height;
+    const ctx = off.getContext("2d");
+    ctx.fillStyle = PDF_DARK;
+    ctx.fillRect(0, 0, off.width, off.height);
+    ctx.drawImage(src, 0, 0);
+    return { data: off.toDataURL("image/png"), aspect: src.height / src.width };
+  } finally {
+    if (prev === undefined) delete chart.options.devicePixelRatio;
+    else chart.options.devicePixelRatio = prev;
+    chart.resize();
+  }
+}
+
+// The caption under a chart: per-run f_rms in run colours (combined) or the
+// plain footnote text (a single log's chart).
+function pptxCaptionRuns(chart) {
+  const wrapper = chart.canvas.closest(".chart-wrapper");
+  const parts = [...(wrapper?.querySelectorAll(".cmb-rms") || [])];
+  if (parts.length) {
+    return [{ text: "f_rms   ", options: { color: "666666" } },
+      ...parts.map(p => ({
+        text: `${p.textContent}     `,
+        options: { color: rgbToHex(p.style.color) || "111111", bold: true },
+      }))];
+  }
+  const foot = wrapper?.querySelector(".chart-footnote")?.textContent;
+  return foot ? [{ text: foot, options: { color: "666666" } }] : null;
+}
+
+// "rgb(79, 157, 255)" or "#4f9dff" -> "4F9DFF" (PptxGenJS wants bare hex).
+function rgbToHex(color) {
+  const c = String(color || "").trim();
+  if (c.startsWith("#")) return c.slice(1).toUpperCase();
+  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c);
+  return m ? m.slice(1, 4).map(v => Number(v).toString(16).padStart(2, "0")).join("").toUpperCase() : "";
+}
+
+function pptxSlideTitle(slide, text, sub) {
+  slide.addText(text, {
+    x: 0.4, y: 0.25, w: PPTX_W - 0.8, h: 0.6, fontSize: 24, bold: true, color: "111111",
+    fontFace: "Helvetica", fit: "shrink",
+  });
+  if (sub) {
+    slide.addText(sub, {
+      x: 0.4, y: 0.82, w: PPTX_W - 0.8, h: 0.35, fontSize: 13, color: "666666", fontFace: "Helvetica",
+    });
+  }
+}
+
+// One table slide: header row of run names in run colours, then the rows; values
+// the runs share are grey, differences in bold ink — as in the on-screen summary.
+function pptxTableSlide(pptx, title, sub, names, rows) {
+  const slide = pptx.addSlide();
+  pptxSlideTitle(slide, title, sub);
+  const n = names.length;
+  const labelW = 2.4;
+  const colW = (PPTX_W - 0.8 - labelW) / n;
+  const head = [{ text: "", options: {} }, ...names.map((name, i) => ({
+    text: name,
+    options: { bold: true, color: rgbToHex(runColor(i)), fontSize: 14 },
+  }))];
+  const body = rows.map(([field, ...values]) => {
+    const same = n > 1 && new Set(values.map(String)).size === 1;
+    return [
+      { text: field, options: { color: "0A7A5A" } },
+      ...values.map(v => ({
+        text: String(v),
+        options: { color: same ? "888888" : "111111", bold: !same && n > 1 },
+      })),
+    ];
+  });
+  slide.addTable([head, ...body], {
+    x: 0.4, y: 1.3, w: PPTX_W - 0.8, colW: [labelW, ...names.map(() => colW)],
+    fontSize: 13, fontFace: "Helvetica", valign: "middle",
+    border: { type: "solid", pt: 0.5, color: "DDDDDD" },
+    rowH: 0.36, autoPage: false,
+  });
+}
+
+// One slide per graph. Each entry: {title, charts: [chart, ...]} — one chart, or a
+// metric's per-log charts in a row (side by side), each labelled by its run.
+function pptxChartSlides(pptx, graphs, names) {
+  graphs.forEach(({ title, charts }) => {
+    const slide = pptx.addSlide();
+    pptxSlideTitle(slide, title);
+    const top = 1.0;
+    const gap = 0.2;
+    const avail = PPTX_H - top - 0.55;      // leave room for the caption
+    const cols = charts.length;
+    const cellW = (PPTX_W - 0.8 - gap * (cols - 1)) / cols;
+    charts.forEach((chart, i) => {
+      if (!chart) return;
+      const img = pptxChartImage(chart);
+      const labelH = cols > 1 ? 0.35 : 0;
+      let w = cellW, h = cellW * img.aspect;
+      if (h > avail - labelH) { h = avail - labelH; w = h / img.aspect; }
+      const x = 0.4 + i * (cellW + gap) + (cellW - w) / 2;
+      if (cols > 1) {
+        slide.addText(names[i] || "", {
+          x: 0.4 + i * (cellW + gap), y: top, w: cellW, h: labelH,
+          fontSize: 14, bold: true, color: rgbToHex(runColor(i)), fontFace: "Helvetica",
+        });
+      }
+      slide.addImage({ data: img.data, x, y: top + labelH, w, h });
+      const caption = pptxCaptionRuns(chart);
+      if (caption) {
+        slide.addText(caption, {
+          x: 0.4 + i * (cellW + gap), y: top + labelH + h + 0.05, w: cellW, h: 0.4,
+          fontSize: 12, fontFace: "Helvetica", fit: "shrink",
+        });
+      }
+    });
+  });
+}
+
+async function exportTabPptx(tabId) {
+  const ctx = exportContextFor(tabId);
+  if (!ctx || ctx.data.some(d => !d)) return;
+  const { sources, sides, data } = ctx;
+  const st = compareStateByTabId[tabId];
+  const names = compareRunNames(sources, data);
+
+  // Graphs as they are laid out on screen.
+  let graphs;
+  if (st?.view === "combined") {
+    graphs = Object.values(chartsByTabId[`${tabId}-combined`] || {}).map(chart => ({
+      title: chart.canvas.closest(".chart-wrapper")?.querySelector("h3")?.textContent.trim() || "",
+      charts: [chart],
+    }));
+  } else {
+    const keys = [];
+    sides.forEach(sd => Object.keys(chartsByTabId[sd] || {}).forEach(k => {
+      if (!keys.includes(k)) keys.push(k);
+    }));
+    const title = reportTitleFor(tabId);
+    graphs = keys.map(key => {
+      const charts = sides.map(sd => chartsByTabId[sd]?.[key] || null);
+      const first = charts.find(Boolean);
+      const metric = first?.canvas.closest(".chart-wrapper")?.querySelector("h3")?.textContent.trim() || key;
+      return { title: title ? `${title}: ${metric}` : metric, charts };
+    }).filter(g => g.charts.some(Boolean));
+  }
+  if (!graphs.length) return alert("Nothing to export — no charts have rendered yet.");
+
+  const opts = await promptExportOptions(reportFilenameStem(ctx.app, data), "pptx", reportTitleFor(tabId));
+  if (!opts) return;
+  const { filename, title } = opts;
+
+  try {
+    await loadScriptOnce(PPTX_URL);
+  } catch (err) {
+    console.error(err);
+    return alert("PowerPoint export needs the PptxGenJS library, which failed to load.\n" +
+                 "Check the network connection and try again.");
+  }
+
+  const pptx = new window.PptxGenJS();
+  pptx.layout = "LAYOUT_WIDE";
+  pptx.title = title || "VCAT results";
+
+  const heading = title || (sources.length > 1 ? "VCAT result comparison" : "VCAT result");
+  const { test, results } = combinedSummaryRows(sources, data);
+  pptxTableSlide(pptx, heading, "Device & test details", names, test);
+  if (results.length) pptxTableSlide(pptx, heading, "Results", names, results);
+  pptxChartSlides(pptx, graphs, names);
+
+  try {
+    const blob = await pptx.write({ outputType: "blob" });
+    downloadBlob(blob, filename);
+  } catch (err) {
+    console.error("PowerPoint export failed:", err);
+    alert("PowerPoint export failed.");
+  }
 }
 
 function exportTabPdf(tabId) {

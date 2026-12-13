@@ -46,10 +46,14 @@ every run on it, smoothed, f_rms shown as a running RMS, and a run summary table
 export; and (AM) **combined PDF**; and (AN) **Save As menu**; and (AO) **projects** — a
 versioned `.vcatproj` file holding every log plus the report settings; and (AP) **tab
 handling** — opens never replace a tab, closing one shows its neighbour; and (AQ) **idle
-cabled iOS devices** are listed.
+cabled iOS devices** are listed; and (AR) **PowerPoint export** — a details slide, a results
+slide and one slide per graph; and (AS) **log header 4001** — the new per-core frequency
+columns and decoder columns read, unknown columns ignored; and (AT) **decoder timing
+graphs** — Decoder Processing Time (comparable across decoders) and an MLVC Processing Deep
+Dive.
 (A/B → `4fa2a5b`; C → `237b96a`; D → `61898ff`; E → `038ea4a`; F → `233d5d3`;
 G → `72f3786` (+ `1acbfdb`); H → `5ff0c88`/`36cfcd3`; I → `072d296`; J → `d4a15aa`;
-K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG → `f3b126d`; AH → `468d8c8`; AI → `4c020a7`; AJ–AQ → the commit adding this line.)
+K–Q → `3be5654`/`025ab30`/`13a6dca`; R–Z → `336a015`; AA–AC → `18470b1`/`425b481`; AD–AG → `f3b126d`; AH → `468d8c8`; AI → `4c020a7`; AJ–AQ → `7491c78`; AR–AT → the commit adding this line.)
 
 ---
 
@@ -1205,6 +1209,54 @@ opens on demand: an idle cabled device reports `disconnected` until something ta
 Wired devices in that state are now listed (the first `devicectl` call brings the tunnel up
 in about 2 s); idle network-only devices are still left out.
 
+## AR. PowerPoint export
+
+**Save As → PowerPoint** writes a 16:9 deck (`.pptx`) of whatever the tab shows:
+1. **Device & test details:** the same fixed rows as the combined summary (§ AK/AM), one
+   column per run, headed by the report title.
+2. **Results:** when there are any.
+3. **One slide per graph.**
+   - Combined view: one chart per slide.
+   - Side by side: the runs' charts for that metric next to each other, titled
+     "<report title>: <metric>".
+
+Charts are captured at 3× device pixel ratio (about 1950×1190) and the ratio is restored
+afterwards. The export dialog supplies the file name and title, as for the other exports.
+PptxGenJS 3.12.0 is loaded from jsDelivr on first use (`loadScriptOnce`), so the first
+export needs network access. If the library fails to load, an alert says so.
+
+## AS. Log header 4001 (`vcat_telemetry_reader.py`)
+
+- **Per-core frequency.** Header 4001 replaced `cpu.freq<N>` with per-interval
+  `cpu.freq_mean<N>` / `cpu.freq_rms<N>`, plus per-cluster `cpu.sm.*` / `cpu.lg.*` columns.
+  The old `startswith("cpu.freq")` match counted both new families as 16 "cores".
+  - `core_freq_columns(row)` now matches exactly: `cpu.freq<N>` if present, else
+    `cpu.freq_mean<N>`.
+  - It is shared by the reader and the f_rms rows in `vcat_telemetry.py` (`_read_rms_rows`).
+  - The cluster columns are ignored for now.
+- **Unknown columns are ignored.** Only the columns the reader names are read.
+- **Decoder timings.** `decoder.proc_time_ns` and MLVC's `decoder.mlvc.{entropy,inference,convert}_time_ns`
+  are read into `DecoderTimeEntry` (all `Optional[int]`), in `VcatdTelemetryData.decoder_times`.
+  - The columns are decoder-specific: a playlist mixing formats leaves MLVC's blank while
+    another decoder plays. Blanks stay `None` (gaps on the graph), never 0.
+  - The list is kept only if some sample has a value.
+  - The payload carries it as `decoder_times`, in ns.
+
+## AT. Decoder timing graphs (`static/main.js`)
+
+- **Decoder Processing Time (ms)** (`decoderProcChart`): `decoder.proc_time_ns` only.
+  - Every decoder logs it, so it appears in comparisons and compares decoders with each other.
+  - It appears on session tabs, live tabs and both comparison views.
+  - In Side by side, a log without the column shows the "not recorded in this log"
+    placeholder.
+  - In Combined it is the `decoderProc` metric, smoothed as a mean.
+- **MLVC Processing Deep Dive (ms)** (`mlvcDeepDiveChart`): processing time with MLVC's
+  entropy, inference and convert stages.
+  - Drawn only when the log has MLVC stage values; never in comparisons, where the stages
+    wouldn't pair across decoders.
+- Both are optional charts (`drawOptionalChart`), appended to the grid when there is data
+  and removed when a reload has none.
+
 ## ⚠️ Notes before pushing
 
 - **Debug timing values** are currently in place and should likely be reverted:
@@ -1244,6 +1296,11 @@ in about 2 s); idle network-only devices are still left out.
   combined view (§ AK) uses the RMS across cores, consistent with f_rms. The two differ
   slightly; switching the spreadsheet to RMS would make them agree.
 - **Save HTML still exports the side-by-side layout**, whichever comparison view is showing.
+- **The PowerPoint export loads PptxGenJS from a CDN** (§ AR); offline, it fails with an
+  alert. Vendoring it like Chart.js would remove that dependency.
+- **Header 4001's per-cluster CPU columns** (`cpu.sm.*`, `cpu.lg.*`) and `cpu.freq_rms<N>`
+  are not read yet (§ AS). The per-cluster f_rms could come straight from the log instead
+  of being computed from per-core means.
 - **Run labels and report titles live in the browser's `localStorage`**, keyed by the staged
   file name; a project carries its own and reapplies them on open. Staged copies (including
   unpacked projects) accumulate in the temp `vcat_opened` dir.

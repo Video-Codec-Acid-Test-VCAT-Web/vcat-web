@@ -62,6 +62,7 @@ __all__ = [
     "playlist_name",
     "playlist_ref",
     "ProcTimeNs",
+    "DecoderTimeEntry",
     "SessionInfo",
     "VcatdTelemetryData",
     "VcataiTelemetryData",
@@ -533,6 +534,7 @@ class VcatdTelemetryData:
     npu_usage: List[CpuUsageEntry] = field(default_factory=list)
     gpu_frame_stats: List[GpuFrameStatsEntry] = field(default_factory=list)
     thermal_status: List[ThermalStatus] = field(default_factory=list)
+    decoder_times: List["DecoderTimeEntry"] = field(default_factory=list)
     app: str = "vcat_d"  # which VCAT app this live session monitors
 
 def make_empty_telemetry_data() -> VcatdTelemetryData:
@@ -562,9 +564,22 @@ def make_empty_telemetry_data() -> VcatdTelemetryData:
     obj.npu_usage = []
     obj.gpu_frame_stats = []
     obj.thermal_status = []
+    obj.decoder_times = []
     obj.app = "vcat_d"
 
     return obj
+
+
+@dataclass
+class DecoderTimeEntry:
+    """Per-sample decoder timings in nanoseconds (header 4001+). Decoder-specific:
+    a playlist mixing formats logs the mlvc stages only while an mlvc file plays,
+    so any of these is None where the log left the column blank."""
+    elapsed_time: float = 0.0
+    proc_ns: Optional[int] = None        # decoder.proc_time_ns
+    entropy_ns: Optional[int] = None     # decoder.mlvc.entropy_time_ns
+    inference_ns: Optional[int] = None   # decoder.mlvc.inference_time_ns
+    convert_ns: Optional[int] = None     # decoder.mlvc.convert_time_ns
 
 
 @dataclass

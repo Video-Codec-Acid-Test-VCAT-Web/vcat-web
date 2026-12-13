@@ -153,15 +153,65 @@ def _read_battery_row(elapsed_time: float, row: dict, level_scale: float = 100.0
     )
 
 
+# Per-core clock columns. Logs up to header 3xxx write one instantaneous reading
+# per core, cpu.freq<N>. Header 4001 replaced it with per-interval statistics —
+# cpu.freq_mean<N> and cpu.freq_rms<N> — plus per-cluster columns (cpu.sm.*,
+# cpu.lg.*). A bare "cpu.freq" prefix match picked up both new families as 16
+# "cores", so the columns are matched exactly: cpu.freq<N> if present, else
+# cpu.freq_mean<N> (the interval's mean clock, the closest to the old reading).
+# Everything else is ignored.
+_FREQ_COLUMN_FAMILIES = (re.compile(r"^cpu\.freq(\d+)$"), re.compile(r"^cpu\.freq_mean(\d+)$"))
+
+
+def core_freq_columns(row: dict) -> dict:
+    """{core index: value string} for the row's per-core clock columns."""
+    for pattern in _FREQ_COLUMN_FAMILIES:
+        found = {}
+        for key, value in row.items():
+            m = pattern.match(key or "")
+            if m:
+                found[int(m.group(1))] = value
+        if found:
+            return found
+    return {}
+
+
 def _read_cpu_freqs(elapsed_time: float, row: dict) -> CpuFreguencyEntry:
     # Blank clocks (iOS exposes none) are left out rather than plotted as 0 MHz.
     freqs = {
-        key.split(".")[-1]: parse_int(value)
-        for key, value in row.items()
-        if key.startswith("cpu.freq") and not _blank(value)
+        f"freq{idx}": parse_int(value)
+        for idx, value in core_freq_columns(row).items()
+        if not _blank(value)
     }
 
     return CpuFreguencyEntry(elapsed_time=elapsed_time, frequencies=freqs)
+
+
+# Decoder timing columns (header 4001+), read only when the log has them. They are
+# decoder-specific and blank while another decoder plays, so blanks stay None
+# (a gap on the graph) rather than 0. Other decoder.* columns are ignored.
+_DECODER_TIME_COLUMNS = {
+    "proc_ns": "decoder.proc_time_ns",
+    "entropy_ns": "decoder.mlvc.entropy_time_ns",
+    "inference_ns": "decoder.mlvc.inference_time_ns",
+    "convert_ns": "decoder.mlvc.convert_time_ns",
+}
+
+
+def _int_or_none(value) -> Optional[int]:
+    if _blank(value):
+        return None
+    try:
+        return parse_int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _read_decoder_times(elapsed_time: float, row: dict) -> DecoderTimeEntry:
+    return DecoderTimeEntry(
+        elapsed_time=elapsed_time,
+        **{field: _int_or_none(row.get(col)) for field, col in _DECODER_TIME_COLUMNS.items()},
+    )
 
 
 def _read_cpu_usages(elapsed_time: float, row: dict) -> CpuUsageEntry:
@@ -296,8 +346,10 @@ def read_telemetry_data(session_id, telemetry_file) -> VcatdTelemetryData:
     cpu_freq: List[CpuFreguencyEntry] = []
     cpu_usage: List[CpuUsageEntry] = []
     system_thermal: List[SystemThermalStatus] = []
+    decoder_times: List[DecoderTimeEntry] = []
 
     rows, header_version, device_info, session_info, test_conditions = _read_telemetry_dicts(telemetry_file)
+    has_decoder_times = bool(rows) and any(col in rows[0] for col in _DECODER_TIME_COLUMNS.values())
 
     # handle unsupported versions of header
     _check_header_version(header_version, device_info)
@@ -315,6 +367,8 @@ def read_telemetry_data(session_id, telemetry_file) -> VcatdTelemetryData:
         system_memory.append(_read_system_memory(elapsed_time, row))
         app_memory.append(read_app_memory(elapsed_time, row))
         system_thermal.append(_read_system_thermal(elapsed_time, row))
+        if has_decoder_times:
+            decoder_times.append(_read_decoder_times(elapsed_time, row))
 
     test_start_time = datetime.fromtimestamp(start_time / 1000.0).isoformat()
 
@@ -362,6 +416,11 @@ def read_telemetry_data(session_id, telemetry_file) -> VcatdTelemetryData:
     telemetry.system_thermal_status = system_thermal
     telemetry.test_conditions = test_conditions
     telemetry.test_details = test_details
+    # Only when some sample actually has a value: a column present but blank
+    # throughout (that decoder never ran) shouldn't produce an empty graph.
+    telemetry.decoder_times = decoder_times if any(
+        getattr(e, f) is not None for e in decoder_times for f in _DECODER_TIME_COLUMNS
+    ) else []
 
     return telemetry
 

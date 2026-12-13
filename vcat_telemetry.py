@@ -76,7 +76,7 @@ from flask import Flask, jsonify, make_response, request, Response, send_from_di
 from vcat_logging import logger
 from vcat_telemetry_data_models import *
 from vcat_telemetry_reader import *
-from vcat_telemetry_reader import parse_json_header
+from vcat_telemetry_reader import parse_json_header, core_freq_columns
 from vcat_telemetry_writer import *
 from vcat_config import *
 
@@ -1976,6 +1976,17 @@ def build_telemetry_response(telemetry, device_id: str) -> dict:
                 }
                 for entry in telemetry.npu_usage
             ],
+            # Decoder stage timings (header 4001+), ns; [] when the log has none.
+            "decoder_times": [
+                {
+                    "elapsed_time": e.elapsed_time,
+                    "proc_ns": e.proc_ns,
+                    "entropy_ns": e.entropy_ns,
+                    "inference_ns": e.inference_ns,
+                    "convert_ns": e.convert_ns,
+                }
+                for e in getattr(telemetry, "decoder_times", []) or []
+            ],
             "frame_drops": [
                 {
                     "elapsed_time": entry.elapsed_time,
@@ -2898,11 +2909,10 @@ def _read_rms_rows(path: str):
         if t0 is None:
             t0 = stamp
         freqs = {}
-        for key, value in row.items():
-            if not key.startswith("cpu.freq"):
-                continue
+        # Same column rule as the reader (cpu.freq<N>, else cpu.freq_mean<N>).
+        for idx, value in core_freq_columns(row).items():
             try:
-                freqs[int(key[len("cpu.freq"):])] = float(value)
+                freqs[idx] = float(value)
             except (TypeError, ValueError):
                 pass
         if freqs:
